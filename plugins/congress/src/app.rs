@@ -827,8 +827,8 @@ mod host {
             }
         }
 
-        /// \brief Move the alarms with a synced schedule, reload what changed and redraw; a manual sync reports
-        ///        the result in a toast.
+        /// \brief Move the alarms with a synced schedule, reload what changed and redraw; a toast reports the
+        ///        result of a manual sync and the error of an automatic one.
         fn finish_sync(&mut self, job: &SyncJob, mut report: SyncReport) {
             let plan = job.plan;
             let m = &mut self.model;
@@ -882,7 +882,7 @@ mod host {
                 }
             }
             self.draw(false);
-            let result = job.manual.then(|| {
+            let result = (job.manual || s.error.is_some()).then(|| {
                 s.error
                     .map_or_else(|| tr(key::SYNC_DONE), |e| sync_error_text(&SdkTr, e))
             });

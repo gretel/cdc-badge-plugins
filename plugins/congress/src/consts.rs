@@ -1,7 +1,7 @@
 //! \file
 //! \brief Compile-time limits and defaults of the congress plugin.
 
-pub const EVENTS_MAX: usize = 1200;
+pub const EVENTS_MAX: usize = 1600;
 /// Events the schedule builder holds beyond `EVENTS_MAX` before it drops the latest ones.
 pub const BUILDER_SLACK: usize = EVENTS_MAX / 8;
 /// Longest event kept; a longer or negative span ends this long after the start.
@@ -45,7 +45,11 @@ pub const TRAVEL_MAX_MIN: u32 = 120;
 pub const POSTS_MAX: usize = 5;
 pub const POST_TEXT_MAX: usize = 600;
 
-pub const DEFAULT_SRC_PUB: &str = "https://api.events.ccc.de/congress/{year}/ical/events/";
+/// Requested once per entry of `EVENT_KINDS`: the feed of all kinds exceeds the 1 MiB the host accepts per response.
+pub const DEFAULT_SRC_PUB: &str =
+    "https://api.events.ccc.de/congress/{year}/ical/events/?kind={kind}";
+/// Public values of `EventKind` in the hub API.
+pub const EVENT_KINDS: [&str; 4] = ["official", "assembly", "sos", "lightning"];
 pub const DEFAULT_LAT: &str = "53.5634";
 pub const DEFAULT_LON: &str = "9.9846";
 pub const DEFAULT_MASTO: &str = "c3infodesk@chaos.social";

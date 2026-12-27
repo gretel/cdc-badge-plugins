@@ -2,8 +2,8 @@
 //! \brief Network sync of schedule and info: pure orchestration over a `Source`, plus the host entry point.
 
 use crate::consts::{
-    DESC_MAX, EVENTS_MAX, FORECAST_SPAN_S, INFO_MAX_AGE_S, JSON_BODY_MAX, MASTO_ID_MAX, POSTS_MAX,
-    SCHEDULE_MAX_AGE_S,
+    DESC_MAX, EVENTS_MAX, EVENT_KINDS, FORECAST_SPAN_S, INFO_MAX_AGE_S, JSON_BODY_MAX,
+    MASTO_ID_MAX, POSTS_MAX, SCHEDULE_MAX_AGE_S,
 };
 use crate::core::civil::{civil_from_days, SECS_PER_DAY, SECS_PER_HOUR, SECS_PER_MIN};
 use crate::core::hash::{fnv1a64, FNV_SEED};
@@ -31,7 +31,7 @@ pub enum SyncError {
     Http(u16),
     /// Connection failure, unusable response or invalid configuration.
     Network,
-    /// The body ended before the announced length or before the end of the feed.
+    /// The body ended before the announced length or before the end of the feed, or exceeds the host's limit.
     Incomplete,
     /// No clock: the info sync needs it, the schedule sync without a remembered congress year.
     NoYear,
@@ -79,7 +79,7 @@ async fn stream(
     match status {
         Ok(status) if (200..300).contains(&status) => Ok(()),
         Ok(status) => Err(SyncError::Http(status)),
-        Err(Error::Other(ERR_INCOMPLETE)) => Err(SyncError::Incomplete),
+        Err(Error::Other(ERR_INCOMPLETE) | Error::NoMemory) => Err(SyncError::Incomplete),
         Err(_) => Err(SyncError::Network),
     }
 }
@@ -88,6 +88,7 @@ async fn stream(
 #[derive(Debug, Clone)]
 pub struct ScheduleInput {
     pub year: i32,
+    /// With `{kind}` in it, one feed per entry of `EVENT_KINDS`.
     pub public_url: String,
     pub hub_fav_url: Option<String>,
     pub extra_url: Option<String>,
@@ -163,9 +164,18 @@ async fn read_optional(
     }
 }
 
-/// \brief Fetch the public feed, the hub favorites feed and the extra feed and build the schedule.
+/// \brief The feeds of a public URL: one per event kind when it contains `{kind}`, else the URL itself.
+fn public_feeds(url: &str) -> Vec<String> {
+    const KIND: &str = "{kind}";
+    if !url.contains(KIND) {
+        return Vec::from([String::from(url)]);
+    }
+    EVENT_KINDS.iter().map(|k| url.replace(KIND, k)).collect()
+}
+
+/// \brief Fetch the public feeds, the hub favorites feed and the extra feed and build the schedule.
 ///
-/// Every feed is parsed while it streams. `Unchanged` when the hash over year, offset and all three
+/// Every feed is parsed while it streams. `Unchanged` when the hash over year, offset and all
 /// feeds (each prefixed by its URL) equals `prev_hash`. At most `EVENTS_MAX` hub favorites are kept. A skipped
 /// extra feed whose events already displaced public events fails the sync with `Incomplete`.
 pub async fn run_schedule(
@@ -177,13 +187,15 @@ pub async fn run_schedule(
     hash = fnv1a64(hash, &offset_s.to_le_bytes());
     let mut builder = ScheduleBuilder::new(input.year);
     let mut count = 0usize;
-    let public = read_feed(src, &input.public_url, offset_s, &mut hash, &mut |e| {
-        count += 1;
-        builder.add(e, 0);
-    })
-    .await;
-    if let Err(e) = public {
-        return ScheduleOutcome::Failed(e);
+    for url in public_feeds(&input.public_url) {
+        let public = read_feed(src, &url, offset_s, &mut hash, &mut |e| {
+            count += 1;
+            builder.add(e, 0);
+        })
+        .await;
+        if let Err(e) = public {
+            return ScheduleOutcome::Failed(e);
+        }
     }
     if count == 0 {
         return ScheduleOutcome::Failed(SyncError::Network);
@@ -540,11 +552,12 @@ pub use host::{adjust_alarms, sync_now};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::consts::{INFO_MAX_AGE_S, SCHEDULE_MAX_AGE_S};
+    use crate::consts::{DEFAULT_SRC_PUB, INFO_MAX_AGE_S, SCHEDULE_MAX_AGE_S};
     use crate::net::{step, yield_now, Source};
     use crate::schedule::model::{F_HUB_FAV, F_PERSONAL};
     use alloc::string::{String, ToString};
     use alloc::vec::Vec;
+    use cdc_badge_plugin::http::BODY_MAX;
     use cdc_badge_plugin::{Error, Result};
 
     const CHUNK: usize = 700;
@@ -654,6 +667,7 @@ mod tests {
                 return Ok(404);
             };
             match r {
+                Reply::Body(b) if b.len() > BODY_MAX => Err(Error::NoMemory),
                 Reply::Body(b) => pieces(b, usize::MAX, on_chunk).await.map(|()| 200),
                 Reply::Status(s) => Ok(*s),
                 Reply::Fail => Err(Error::Generic),
@@ -711,6 +725,50 @@ mod tests {
         assert!(matches!(
             run_schedule(&mut f, &input(h), 3600),
             ScheduleOutcome::Unchanged
+        ));
+    }
+
+    /// \brief The hub: the whole feed exceeds the host's body limit, every kind on its own fits.
+    fn large_hub() -> Fake {
+        let whole = feed(8000, "a");
+        assert!(whole.len() > BODY_MAX);
+        Fake::new()
+            .with("/ical/events/", Reply::Body(whole))
+            .with("kind=official", Reply::Body(feed(3, "o")))
+            .with("kind=assembly", Reply::Body(feed(4, "s")))
+            .with("kind=sos", Reply::Body(feed(5, "w")))
+            .with("kind=lightning", Reply::Body(feed(0, "l")))
+    }
+
+    fn default_input() -> ScheduleInput {
+        ScheduleInput {
+            public_url: DEFAULT_SRC_PUB.into(),
+            ..input(0)
+        }
+    }
+
+    #[test]
+    fn default_source_loads_a_hub_feed_above_the_body_limit() {
+        match run_schedule(&mut large_hub(), &default_input(), 3600) {
+            ScheduleOutcome::Updated(s, _) => assert_eq!(s.events.len(), 12),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn one_failed_kind_fails_the_sync() {
+        let mut hub = large_hub().with("kind=sos", Reply::Status(503));
+        assert!(matches!(
+            run_schedule(&mut hub, &default_input(), 3600),
+            ScheduleOutcome::Failed(SyncError::Http(503))
+        ));
+    }
+
+    #[test]
+    fn body_above_the_limit_is_reported_as_incomplete() {
+        assert!(matches!(
+            run_schedule(&mut Fake::ok(feed(8000, "a")), &input(0), 3600),
+            ScheduleOutcome::Failed(SyncError::Incomplete)
         ));
     }
 
