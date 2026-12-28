@@ -15,7 +15,7 @@ pub const ERR_INCOMPLETE: i32 = -1000;
 
 /// \brief GET access to URLs, delivering the response body in pieces.
 pub trait Source {
-    /// \brief Fetch `url`; `on_chunk` receives the body pieces of a 2xx response only.
+    /// \brief Fetch `url`; `on_chunk` receives the body pieces of a 2xx response only, those before a failure included.
     /// \return The HTTP status, or `Err` on a connection failure at any point of the transfer.
     fn stream(
         &mut self,

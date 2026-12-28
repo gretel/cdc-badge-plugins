@@ -5,8 +5,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::consts::{
-    AUTO_SYNC_RETRY_S, DEFAULT_LAT, DEFAULT_LON, DEFAULT_MASTO, MASTO_ACCOUNT_MAX, NVS_LAT,
-    NVS_LON, NVS_MASTO, TEXT_INPUT_MAX_CHARS, TRAVEL_CHOICES_MIN, TRAVEL_MAX_MIN,
+    AUTO_SYNC_RETRY_EMPTY_S, AUTO_SYNC_RETRY_S, DEFAULT_LAT, DEFAULT_LON, DEFAULT_MASTO,
+    MASTO_ACCOUNT_MAX, NVS_LAT, NVS_LON, NVS_MASTO, TEXT_INPUT_MAX_CHARS, TRAVEL_CHOICES_MIN,
+    TRAVEL_MAX_MIN,
 };
 use crate::core::civil::{to_local, SECS_PER_MIN};
 use crate::friends::book::{Friend, FriendBook};
@@ -118,12 +119,23 @@ impl MinuteTicker {
 }
 
 /// \brief Whether opening the plugin starts a sync: something is stale and no automatic sync failed within
-/// `AUTO_SYNC_RETRY_S`. Without clock a recorded failure blocks it, since its age is unknown.
-pub fn auto_sync_due(plan: SyncPlan, now: Option<i64>, fail_at: Option<i64>) -> bool {
+/// `AUTO_SYNC_RETRY_S`, or `AUTO_SYNC_RETRY_EMPTY_S` without a schedule. Without clock the age of a recorded failure
+/// is unknown: it blocks the sync only while there is a schedule.
+pub fn auto_sync_due(
+    plan: SyncPlan,
+    now: Option<i64>,
+    fail_at: Option<i64>,
+    has_schedule: bool,
+) -> bool {
+    let retry_s = if has_schedule {
+        AUTO_SYNC_RETRY_S
+    } else {
+        AUTO_SYNC_RETRY_EMPTY_S
+    };
     let backoff_over = match (now, fail_at) {
         (_, None) => true,
-        (Some(now), Some(at)) => !(0..AUTO_SYNC_RETRY_S as i64).contains(&(now - at)),
-        (None, Some(_)) => false,
+        (Some(now), Some(at)) => !(0..retry_s as i64).contains(&(now - at)),
+        (None, Some(_)) => !has_schedule,
     };
     (plan.schedule || plan.info) && backoff_over
 }
@@ -131,7 +143,7 @@ pub fn auto_sync_due(plan: SyncPlan, now: Option<i64>, fail_at: Option<i64>) -> 
 /// \brief What a finished sync changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SyncSummary {
-    /// First failure, schedule before info, then the schedule warning.
+    /// First failure, schedule before info, a partial schedule counting as one, then the schedule warning.
     pub error: Option<SyncError>,
     pub schedule_updated: bool,
     pub info_updated: bool,
@@ -142,6 +154,7 @@ pub fn summarize(r: &SyncReport) -> SyncSummary {
         error: r
             .schedule
             .and_then(Result::err)
+            .or(r.schedule_partial.then_some(SyncError::Partial))
             .or(r.info.and_then(Result::err))
             .or(r.schedule_warning),
         schedule_updated: r.schedule == Some(Ok(true)),
@@ -422,6 +435,8 @@ pub fn sync_error_text(tr: &dyn Tr, e: SyncError) -> String {
         SyncError::Incomplete => tr.tr("err_incomplete"),
         SyncError::NoYear => tr.tr("empty_clock"),
         SyncError::Storage => tr.tr("err_storage"),
+        SyncError::Timeout => tr.tr("err_timeout"),
+        SyncError::Partial => tr.tr("err_partial"),
     }
 }
 
@@ -674,6 +689,10 @@ mod host {
             m.info = cache::load_info();
             m.info_at = m.info.as_ref().map(|i| i.fetched_at);
             m.status.schedule_at = cache::schedule_at();
+            m.status.last_error = m
+                .schedule()
+                .is_some_and(|s| s.partial)
+                .then_some(SyncError::Partial);
             m.official_only = prefs::get_u32(NVS_FILTER).is_some_and(|v| v != 0);
             let friends = load_friends();
             app.loaded.friends = friends.is_some();
@@ -755,12 +774,12 @@ mod host {
         fn auto_sync(&mut self) {
             let plan = sync::plan(
                 now(),
-                self.model.status.schedule_at,
+                self.model.schedule().and(self.model.status.schedule_at),
                 self.model.info_at,
                 false,
             );
             let fail_at = prefs::get_u32(NVS_AUTO_FAIL_AT).map(i64::from);
-            if auto_sync_due(plan, now(), fail_at) {
+            if auto_sync_due(plan, now(), fail_at, self.model.schedule().is_some()) {
                 self.sync(plan, AUTO_WIFI_TIMEOUT_MS, false);
             }
         }
@@ -857,7 +876,7 @@ mod host {
             m.status.last_error = s.error;
             let stored = match s.error {
                 None => erase(NVS_AUTO_FAIL_AT),
-                Some(_) if !job.manual => nvs::set_u32(
+                Some(_) if !job.manual || report.schedule_partial => nvs::set_u32(
                     NVS_AUTO_FAIL_AT,
                     u32::try_from(time::unix_time()).unwrap_or(0),
                 ),
@@ -1579,14 +1598,46 @@ mod tests {
     fn auto_sync_gating() {
         let now = 100_000;
         let retry = AUTO_SYNC_RETRY_S as i64;
-        assert!(auto_sync_due(STALE, Some(now), None));
-        assert!(!auto_sync_due(FRESH, Some(now), None));
-        assert!(!auto_sync_due(STALE, Some(now), Some(now - retry + 1)));
-        assert!(auto_sync_due(STALE, Some(now), Some(now - retry)));
-        assert!(auto_sync_due(STALE, Some(now), Some(0)));
-        assert!(auto_sync_due(STALE, Some(now), Some(now + 60)));
-        assert!(auto_sync_due(STALE, None, None));
-        assert!(!auto_sync_due(STALE, None, Some(0)));
+        assert!(auto_sync_due(STALE, Some(now), None, true));
+        assert!(!auto_sync_due(FRESH, Some(now), None, true));
+        assert!(!auto_sync_due(
+            STALE,
+            Some(now),
+            Some(now - retry + 1),
+            true
+        ));
+        assert!(auto_sync_due(STALE, Some(now), Some(now - retry), true));
+        assert!(auto_sync_due(STALE, Some(now), Some(0), true));
+        assert!(auto_sync_due(STALE, Some(now), Some(now + 60), true));
+        assert!(auto_sync_due(STALE, None, None, true));
+        assert!(!auto_sync_due(STALE, None, Some(0), true));
+    }
+
+    #[test]
+    fn auto_sync_without_a_schedule_retries_soon() {
+        const FEW_MINUTES: i64 = 5 * 60;
+        let now = 100_000;
+        assert!(!auto_sync_due(STALE, Some(now), Some(now - 1), false));
+        assert!(auto_sync_due(
+            STALE,
+            Some(now),
+            Some(now - FEW_MINUTES),
+            false
+        ));
+        assert!(auto_sync_due(STALE, None, Some(0), false));
+        assert!(!auto_sync_due(FRESH, Some(now), None, false));
+    }
+
+    #[test]
+    fn partial_schedule_is_the_error_before_a_failed_info() {
+        let s = summarize(&SyncReport {
+            schedule: Some(Ok(true)),
+            schedule_partial: true,
+            info: Some(Err(SyncError::Network)),
+            ..SyncReport::default()
+        });
+        assert_eq!(s.error, Some(SyncError::Partial));
+        assert!(s.schedule_updated);
     }
 
     #[test]
@@ -1854,6 +1905,8 @@ mod tests {
             SyncError::Incomplete,
             SyncError::NoYear,
             SyncError::Storage,
+            SyncError::Timeout,
+            SyncError::Partial,
         ]
         .into_iter()
         .map(|e| sync_error_text(&tr, e))
@@ -1919,6 +1972,8 @@ mod tests {
             SyncError::Incomplete,
             SyncError::NoYear,
             SyncError::Storage,
+            SyncError::Timeout,
+            SyncError::Partial,
         ] {
             sync_error_text(&rec, e);
         }

@@ -107,6 +107,8 @@ pub const STEP_BYTES: usize = 4 * STREAM_CHUNK;
 pub const PROGRESS_REDRAW_KB: usize = 64;
 pub const AUTO_WIFI_TIMEOUT_MS: u32 = 5_000;
 pub const AUTO_SYNC_RETRY_S: u64 = 2 * 3600;
+/// Same without a cached schedule.
+pub const AUTO_SYNC_RETRY_EMPTY_S: u64 = 3 * 60;
 
 /// Longest i18n value the SDK lookup returns whole (4096-byte buffer including the NUL).
 pub const I18N_VALUE_MAX_BYTES: usize = 4095;

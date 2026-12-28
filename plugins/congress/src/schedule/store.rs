@@ -10,8 +10,8 @@ use crate::core::bytes::{self, seal, truncate_utf8, Reader, TRAILER_LEN};
 use crate::core::hash::{fnv1a64, FNV_SEED};
 
 const MAGIC: &[u8; 4] = b"CGS1";
-const VERSION: u8 = 1;
-const HEADER_LEN: usize = 4 + 1 + 4 + 8 + 2;
+const VERSION: u8 = 2;
+const HEADER_LEN: usize = 4 + 1 + 4 + 8 + 1 + 2;
 const COUNT_LEN: usize = 2;
 /// Bytes of one event record without its title text.
 const RECORD_FIXED_LEN: usize = 8 + 8 + 8 + 1 + 1 + 1 + 1 + 1 + 4 + 2;
@@ -82,6 +82,7 @@ pub fn encode_index(s: &Schedule) -> Vec<u8> {
     o.push(VERSION);
     o.extend_from_slice(&s.year.to_le_bytes());
     o.extend_from_slice(&s.src_hash.to_le_bytes());
+    o.push(u8::from(s.partial));
     o.extend_from_slice(&s.dropped.to_le_bytes());
     push_table(&mut o, &s.rooms);
     push_table(&mut o, &s.tracks);
@@ -126,6 +127,7 @@ pub fn decode_index(b: &[u8]) -> Result<Schedule, StoreError> {
     truncated(r.take(MAGIC.len() + 1))?;
     let year = i32::from_le_bytes(truncated(r.arr())?);
     let src_hash = u64::from_le_bytes(truncated(r.arr())?);
+    let partial = truncated(r.u8())? != 0;
     let dropped = u16::from_le_bytes(truncated(r.arr())?);
     let rooms = table(&mut r)?;
     let tracks = table(&mut r)?;
@@ -154,6 +156,7 @@ pub fn decode_index(b: &[u8]) -> Result<Schedule, StoreError> {
     Ok(Schedule {
         year,
         src_hash,
+        partial,
         dropped,
         rooms,
         tracks,
@@ -299,6 +302,15 @@ mod tests {
                 ..s
             }
         );
+    }
+
+    #[test]
+    fn partial_flag_roundtrip() {
+        let s = Schedule {
+            partial: true,
+            ..build(sample()).0
+        };
+        assert!(decode_index(&encode_index(&s)).unwrap().partial);
     }
 
     #[test]

@@ -168,13 +168,18 @@ pub fn label(tr: &dyn Tr, s: &Schedule, i: usize, offset_s: i32) -> String {
         .collect()
 }
 
-/// \brief One change per book entry, in book order, after the schedule was replaced.
+/// \brief One change per book entry, in book order, after the schedule was replaced. An event missing in a partial
+/// schedule keeps its alarm.
 pub fn after_sync(book: &AlarmBook, s: &Schedule, now: i64) -> Vec<AlarmChange> {
     book.entries
         .iter()
         .map(|entry| {
             let Some(idx) = s.events.iter().position(|e| e.key == entry.key) else {
-                return AlarmChange::Remove(*entry);
+                return if s.partial {
+                    AlarmChange::Keep
+                } else {
+                    AlarmChange::Remove(*entry)
+                };
             };
             let ring = ring_time(s.events[idx].start, entry.travel_min);
             if ring <= now {
@@ -367,6 +372,25 @@ mod tests {
         assert!(matches!(
             &after_sync(&book, &s, 0)[..],
             [AlarmChange::Remove(_)]
+        ));
+    }
+
+    #[test]
+    fn event_missing_in_a_partial_schedule_keeps_its_alarm() {
+        let book = book_with(key_b(), 10, 7, at(15, 0) - 600);
+        let partial = |evs| Schedule {
+            partial: true,
+            ..sched(evs)
+        };
+        let missing = partial(vec![ev("a", "Talk A", "fork", at(14, 0))]);
+        assert!(matches!(
+            &after_sync(&book, &missing, 0)[..],
+            [AlarmChange::Keep]
+        ));
+        let moved = partial(vec![ev("b", "Talk B", "fork", at(15, 30))]);
+        assert!(matches!(
+            &after_sync(&book, &moved, 0)[..],
+            [AlarmChange::Move { .. }]
         ));
     }
 

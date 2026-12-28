@@ -44,11 +44,13 @@ pub struct Event {
     pub desc: DescRef,
 }
 
-/// \brief Complete schedule; `uids[i]` belongs to `events[i]`.
+/// \brief Schedule; `uids[i]` belongs to `events[i]`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Schedule {
     pub year: i32,
     pub src_hash: u64,
+    /// A feed was not loaded in full: an event may be missing here although it still exists.
+    pub partial: bool,
     pub dropped: u16,
     pub rooms: Vec<String>,
     pub tracks: Vec<String>,

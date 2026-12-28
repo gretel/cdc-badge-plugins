@@ -27,7 +27,9 @@ impl Source for HttpSource {
         for (k, v) in headers {
             req.header(k, v)?;
         }
-        let status = u16::try_from(req.perform()?).map_err(|_| Error::Generic)?;
+        let performed = req.perform();
+        let status = performed.or_else(|_| req.status())?;
+        let status = u16::try_from(status).map_err(|_| Error::Generic)?;
         if (200..300).contains(&status) {
             let mut buf = [0u8; STREAM_CHUNK];
             let mut total = 0usize;
@@ -46,11 +48,13 @@ impl Source for HttpSource {
                 self.received.set(self.received.get() + n);
                 on_chunk(&buf[..n])?;
             }
+            performed?;
             let expected = req.content_length();
             if expected > 0 && expected != total {
                 return Err(Error::Other(ERR_INCOMPLETE));
             }
         }
+        performed?;
         Ok(status)
     }
 }

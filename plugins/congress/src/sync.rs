@@ -37,6 +37,10 @@ pub enum SyncError {
     NoYear,
     /// Writing the cache failed.
     Storage,
+    /// The connection is too slow: a request ran out of time.
+    Timeout,
+    /// The schedule was saved without the events of a feed that failed.
+    Partial,
 }
 
 /// \brief What a sync run has to refresh.
@@ -80,6 +84,7 @@ async fn stream(
         Ok(status) if (200..300).contains(&status) => Ok(()),
         Ok(status) => Err(SyncError::Http(status)),
         Err(Error::Other(ERR_INCOMPLETE) | Error::NoMemory) => Err(SyncError::Incomplete),
+        Err(Error::Timeout) => Err(SyncError::Timeout),
         Err(_) => Err(SyncError::Network),
     }
 }
@@ -92,7 +97,19 @@ pub struct ScheduleInput {
     pub public_url: String,
     pub hub_fav_url: Option<String>,
     pub extra_url: Option<String>,
+    /// Hash of the complete schedule cached for `year`, else 0.
     pub prev_hash: u64,
+    /// Events of the partial schedule cached for `year`, else 0.
+    pub prev_partial_events: usize,
+}
+
+/// \brief `prev_hash` and `prev_partial_events` for the `cached` schedule.
+pub fn previous(cached: Option<&Schedule>, year: i32) -> (u64, usize) {
+    match cached.filter(|s| s.year == year) {
+        Some(s) if s.partial => (0, s.events.len()),
+        Some(s) => (s.src_hash, 0),
+        None => (0, 0),
+    }
 }
 
 /// \brief Result of a schedule sync.
@@ -134,8 +151,8 @@ fn transient_status(status: u16) -> bool {
 }
 
 /// \brief Read an optional feed into `on_event`. A feed without URL, or one gone (4xx) or failing while there is no
-/// cache yet, is skipped and hashes as an empty body; any other failure aborts the sync. With `strict` and a cache,
-/// a 4xx aborts as well.
+/// complete cache, is skipped and hashes as an empty body; any other failure aborts the sync. With `strict` and a
+/// complete cache, a 4xx aborts as well. `failed` takes the error of a skipped feed that is not gone.
 /// \return `Ok(true)` when the feed was read, `Ok(false)` when it is skipped: the caller then drops what
 ///         `on_event` received.
 async fn read_optional(
@@ -144,6 +161,7 @@ async fn read_optional(
     offset_s: i32,
     hash: &mut u64,
     (has_cache, strict): (bool, bool),
+    failed: &mut Option<SyncError>,
     on_event: &mut dyn FnMut(IcalEvent),
 ) -> Result<bool, SyncError> {
     let Some(url) = url else {
@@ -157,7 +175,8 @@ async fn read_optional(
             Ok(false)
         }
         Err(e) if has_cache => Err(e),
-        Err(_) => {
+        Err(e) => {
+            *failed = failed.or(Some(e));
             *hash = fnv1a64(start, url.as_bytes());
             Ok(false)
         }
@@ -178,6 +197,9 @@ fn public_feeds(url: &str) -> Vec<String> {
 /// Every feed is parsed while it streams. `Unchanged` when the hash over year, offset and all
 /// feeds (each prefixed by its URL) equals `prev_hash`. At most `EVENTS_MAX` hub favorites are kept. A skipped
 /// extra feed whose events already displaced public events fails the sync with `Incomplete`.
+///
+/// Without a complete cache a failed feed leaves a partial schedule of everything received; public feeds after a
+/// lost connection are not requested. A partial schedule with fewer events than the cached one fails the sync.
 pub async fn run_schedule(
     src: &mut impl Source,
     input: &ScheduleInput,
@@ -187,6 +209,8 @@ pub async fn run_schedule(
     hash = fnv1a64(hash, &offset_s.to_le_bytes());
     let mut builder = ScheduleBuilder::new(input.year);
     let mut count = 0usize;
+    let has_cache = input.prev_hash != 0;
+    let mut failed = None;
     for url in public_feeds(&input.public_url) {
         let public = read_feed(src, &url, offset_s, &mut hash, &mut |e| {
             count += 1;
@@ -194,13 +218,18 @@ pub async fn run_schedule(
         })
         .await;
         if let Err(e) = public {
-            return ScheduleOutcome::Failed(e);
+            if has_cache {
+                return ScheduleOutcome::Failed(e);
+            }
+            failed = failed.or(Some(e));
+            if e == SyncError::Network {
+                break;
+            }
         }
     }
     if count == 0 {
-        return ScheduleOutcome::Failed(SyncError::Network);
+        return ScheduleOutcome::Failed(failed.unwrap_or(SyncError::Network));
     }
-    let has_cache = input.prev_hash != 0;
     let mut fav_keys = Vec::new();
     let favs = input.hub_fav_url.as_deref();
     match read_optional(
@@ -209,6 +238,7 @@ pub async fn run_schedule(
         offset_s,
         &mut hash,
         (has_cache, false),
+        &mut failed,
         &mut |e| {
             if fav_keys.len() < EVENTS_MAX {
                 fav_keys.push(event_key(&e.uid, &e.summary, e.start));
@@ -229,6 +259,7 @@ pub async fn run_schedule(
         offset_s,
         &mut hash,
         (has_cache, true),
+        &mut failed,
         &mut |e| builder.add(e, F_PERSONAL),
     )
     .await
@@ -246,7 +277,13 @@ pub async fn run_schedule(
         return ScheduleOutcome::Unchanged;
     }
     builder.mark_hub_favorites(&fav_keys);
-    let (schedule, buckets) = builder.finish(hash);
+    let (mut schedule, buckets) = builder.finish(hash);
+    if let Some(e) = failed {
+        if schedule.events.len() < input.prev_partial_events {
+            return ScheduleOutcome::Failed(e);
+        }
+        schedule.partial = true;
+    }
     ScheduleOutcome::Updated(schedule, buckets)
 }
 
@@ -399,6 +436,8 @@ pub struct SyncReport {
     /// `Ok(true)` when the cached schedule was replaced.
     pub schedule: Option<Result<bool, SyncError>>,
     pub info: Option<Result<(), SyncError>>,
+    /// The cached schedule was replaced by a partial one.
+    pub schedule_partial: bool,
     pub alarms_moved: u16,
     pub alarms_removed: u16,
     /// Storage failure after the schedule itself was saved (timestamp or alarm book).
@@ -411,7 +450,7 @@ mod host {
     use crate::cache;
     use crate::consts::{
         DEFAULT_LAT, DEFAULT_LON, DEFAULT_MASTO, DEFAULT_SRC_PUB, NVS_ALARMS, NVS_LAT, NVS_LON,
-        NVS_MASTO, NVS_MASTO_FOR, NVS_SRC_PUB, NVS_YEAR, RMEM_EXTRA, RMEM_HUBFAV,
+        NVS_MASTO, NVS_MASTO_FOR, NVS_SCHED_AT, NVS_SRC_PUB, NVS_YEAR, RMEM_EXTRA, RMEM_HUBFAV,
     };
     use crate::core::congress::Congress;
     use crate::i18n::Tr;
@@ -463,23 +502,29 @@ mod host {
         report: &mut SyncReport,
     ) -> Result<bool, SyncError> {
         let year = congress_year()?;
+        let (prev_hash, prev_partial_events) = previous(cache::load_index().as_ref(), year);
         let input = ScheduleInput {
             year,
             public_url: Congress { year }.fill(&setting(NVS_SRC_PUB, DEFAULT_SRC_PUB)),
             hub_fav_url: rmem_text(RMEM_HUBFAV),
             extra_url: rmem_text(RMEM_EXTRA),
-            prev_hash: cache::load_index().map_or(0, |s| s.src_hash),
+            prev_hash,
+            prev_partial_events,
         };
         let replaced = match run_schedule(src, &input, offset_s).await {
             ScheduleOutcome::Failed(e) => return Err(e),
             ScheduleOutcome::Unchanged => false,
             ScheduleOutcome::Updated(s, buckets) => {
                 yield_now().await;
+                if s.partial {
+                    prefs::erase(NVS_SCHED_AT).map_err(|_| SyncError::Storage)?;
+                }
                 cache::save_schedule(&s, &buckets).map_err(|_| SyncError::Storage)?;
+                report.schedule_partial = s.partial;
                 true
             }
         };
-        if time::is_time_set() {
+        if !report.schedule_partial && time::is_time_set() {
             report.schedule_warning = cache::set_schedule_at(time::unix_time())
                 .err()
                 .map(|_| SyncError::Storage);
@@ -692,6 +737,7 @@ mod tests {
             hub_fav_url: None,
             extra_url: None,
             prev_hash,
+            prev_partial_events: 0,
         }
     }
 
@@ -756,12 +802,108 @@ mod tests {
     }
 
     #[test]
-    fn one_failed_kind_fails_the_sync() {
+    fn one_failed_kind_keeps_a_complete_cache() {
         let mut hub = large_hub().with("kind=sos", Reply::Status(503));
         assert!(matches!(
-            run_schedule(&mut hub, &default_input(), 3600),
+            run_schedule(&mut hub, &cached_input(1), 3600),
             ScheduleOutcome::Failed(SyncError::Http(503))
         ));
+        assert!(!hub.requested("kind=lightning"));
+    }
+
+    fn cached_input(prev_hash: u64) -> ScheduleInput {
+        ScheduleInput {
+            prev_hash,
+            ..default_input()
+        }
+    }
+
+    /// \brief The hub over a slow link: `assembly` is cut by the request deadline.
+    fn slow_hub() -> Fake {
+        let body = feed(4, "s");
+        let cut = body.find("UID:s2").unwrap();
+        large_hub().with("kind=assembly", Reply::DropAfter(body, cut))
+    }
+
+    fn updated(hub: &mut Fake, input: &ScheduleInput) -> Schedule {
+        match run_schedule(hub, input, 3600) {
+            ScheduleOutcome::Updated(s, _) => s,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn slow_kind_leaves_a_partial_schedule() {
+        let s = updated(&mut slow_hub(), &default_input());
+        assert!(s.partial);
+        assert_eq!(s.events.len(), 3 + 2 + 5);
+        assert!(!updated(&mut large_hub(), &default_input()).partial);
+    }
+
+    #[test]
+    fn partial_schedule_never_replaces_a_complete_one() {
+        assert!(matches!(
+            run_schedule(&mut slow_hub(), &cached_input(1), 3600),
+            ScheduleOutcome::Failed(SyncError::Timeout)
+        ));
+    }
+
+    #[test]
+    fn partial_schedule_is_replaced_by_a_complete_or_larger_one() {
+        let first = updated(&mut slow_hub(), &default_input());
+        let after = |events: usize| ScheduleInput {
+            prev_partial_events: events,
+            ..default_input()
+        };
+        assert_eq!(previous(Some(&first), 2026), (0, 10));
+        assert!(updated(&mut slow_hub(), &after(10)).partial);
+        assert!(matches!(
+            run_schedule(&mut slow_hub(), &after(11), 3600),
+            ScheduleOutcome::Failed(SyncError::Timeout)
+        ));
+        let full = updated(&mut large_hub(), &after(10));
+        assert!(!full.partial);
+        assert_eq!(previous(Some(&full), 2026), (full.src_hash, 0));
+        assert_eq!(previous(Some(&full), 2027), (0, 0));
+        assert!(matches!(
+            run_schedule(&mut large_hub(), &cached_input(full.src_hash), 3600),
+            ScheduleOutcome::Unchanged
+        ));
+    }
+
+    #[test]
+    fn lost_connection_ends_the_public_feeds() {
+        let mut hub = large_hub().with("kind=assembly", Reply::Fail);
+        assert!(updated(&mut hub, &default_input()).partial);
+        assert!(!hub.requested("kind=sos"));
+        let mut offline = large_hub().with("kind=official", Reply::Fail);
+        assert!(matches!(
+            run_schedule(&mut offline, &default_input(), 3600),
+            ScheduleOutcome::Failed(SyncError::Network)
+        ));
+    }
+
+    #[test]
+    fn failed_optional_feed_without_cache_leaves_a_partial_schedule() {
+        let with = |reply: Reply, extra: bool| {
+            let part = if extra { "extra" } else { "fav" };
+            let url = Some(format!("https://x/{part}"));
+            let i = if extra {
+                ScheduleInput {
+                    extra_url: url,
+                    ..input(0)
+                }
+            } else {
+                input_fav(0)
+            };
+            updated(&mut Fake::ok(feed(5, "a")).with(part, reply), &i).partial
+        };
+        for extra in [false, true] {
+            assert!(with(Reply::DropAfter(feed(3, "e"), 100), extra));
+            assert!(with(Reply::Status(503), extra));
+            assert!(!with(Reply::Status(404), extra));
+            assert!(!with(Reply::Body(feed(3, "e")), extra));
+        }
     }
 
     #[test]
@@ -775,17 +917,17 @@ mod tests {
     #[test]
     fn failed_sync_keeps_cache() {
         assert!(matches!(
-            run_schedule(&mut Fake::status(500), &input(0), 3600),
+            run_schedule(&mut Fake::status(500), &input(1), 3600),
             ScheduleOutcome::Failed(SyncError::Http(500))
         ));
         assert!(matches!(
-            run_schedule(&mut Fake::drop_after(feed(40, "a"), 3000), &input(0), 3600),
-            ScheduleOutcome::Failed(SyncError::Network)
+            run_schedule(&mut Fake::drop_after(feed(40, "a"), 3000), &input(1), 3600),
+            ScheduleOutcome::Failed(SyncError::Timeout)
         ));
         assert!(matches!(
             run_schedule(
                 &mut Fake::new().with("pub", Reply::Truncated(feed(40, "a"), 3000)),
-                &input(0),
+                &input(1),
                 3600
             ),
             ScheduleOutcome::Failed(SyncError::Incomplete)
@@ -793,19 +935,19 @@ mod tests {
         assert!(matches!(
             run_schedule(
                 &mut Fake::new().with("pub", Reply::Incomplete),
-                &input(0),
+                &input(1),
                 3600
             ),
             ScheduleOutcome::Failed(SyncError::Incomplete)
         ));
         assert!(matches!(
-            run_schedule(&mut Fake::new().with("pub", Reply::Fail), &input(0), 3600),
+            run_schedule(&mut Fake::new().with("pub", Reply::Fail), &input(1), 3600),
             ScheduleOutcome::Failed(SyncError::Network)
         ));
         assert!(matches!(
             run_schedule(
                 &mut Fake::ok("<html>not a feed</html>".into()),
-                &input(0),
+                &input(1),
                 3600
             ),
             ScheduleOutcome::Failed(SyncError::Network)
@@ -813,7 +955,7 @@ mod tests {
         assert!(matches!(
             run_schedule(
                 &mut Fake::ok("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n".into()),
-                &input(0),
+                &input(1),
                 3600
             ),
             ScheduleOutcome::Failed(SyncError::Incomplete)
