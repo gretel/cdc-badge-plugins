@@ -1,6 +1,6 @@
 {
   "id": "congress",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "author": "krim",
   "icon_bitmap": "FFFF8015AAAB8255ABAB83F5ABAB8757AAABFFFF018063C6F7EFF7EF00000000",
   "host_api_level_min": "0.9.3",
