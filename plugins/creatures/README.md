@@ -75,6 +75,11 @@ all when the journal is full. Other files in that folder take room away from it.
 change writes a new version of one file and then deletes the old one, so a power loss
 costs at most the last change. A damaged creature does not affect the others.
 
+## Export
+
+The script in [`export`](export/README.md) reads the journal from the badge over USB and
+writes one HTML page with all cards in colour, a table or a backup.
+
 ## Battle
 
 The team has 3 places. Its creatures come first when you choose one for a battle. A
