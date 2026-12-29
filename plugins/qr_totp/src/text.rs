@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 
 /// Characters per line of the info view, which breaks at spaces only.
 const COLUMNS: usize = 44;
+const GROUP_SEPARATOR: char = '\u{1D}';
 /// Characters per page; the info view holds 2047.
 pub const PAGE_CHARS: usize = 1900;
 
@@ -17,7 +18,11 @@ pub fn pages(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut page = String::new();
     let (mut chars, mut word) = (0, 0);
-    for c in text.chars().filter(|c| *c == '\n' || !c.is_control()) {
+    // GS1 codes separate their fields with the group separator.
+    let shown = text
+        .chars()
+        .map(|c| if c == GROUP_SEPARATOR { '\n' } else { c });
+    for c in shown.filter(|c| *c == '\n' || !c.is_control()) {
         if chars >= PAGE_CHARS {
             out.push(core::mem::take(&mut page));
             (chars, word) = (0, 0);
@@ -83,6 +88,7 @@ mod tests {
         assert!(page.split('\n').all(|l| l.len() <= COLUMNS));
         assert_eq!(page.replace('\n', ""), format!("a{}", url));
         assert_eq!(pages("two words"), ["two words"]);
+        assert_eq!(pages("0104012\u{1D}10AB"), ["0104012\n10AB"]);
         assert!(pages("").is_empty());
     }
 

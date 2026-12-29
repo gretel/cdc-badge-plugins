@@ -3,7 +3,7 @@
 //!        registers this plugin uses. Pure, host-testable.
 //!
 //! Writes change the running settings only; the scanner has its saved ones
-//! back after a power cycle.
+//! back after a power cycle. [`save_command`] saves all running settings.
 
 use alloc::vec::Vec;
 
@@ -20,18 +20,47 @@ pub const REG_LIGHT_LEVEL: u16 = 0x0015;
 ///
 /// [`Settings::ring_registers`]: crate::settings::Settings::ring_registers
 pub const REG_RING: u16 = 0x001B;
-/// Bits 3-2: character set of the output, `11` is UTF-8.
+/// Character set of the codes in bits 5-4 and of the output in bits 3-2, `11` is
+/// UTF-8. With `10` for the codes, which detects it, firmware V1.08 sends only
+/// the first byte of the length header for a code of plain ASCII.
 pub const REG_ENCODING: u16 = 0x000D;
-pub const ENCODING_UTF8: u8 = 0x0C;
-/// Bit 7: each scan goes out with a length header.
+pub const ENCODING_UTF8: u8 = 0x3C;
+/// Bit 7: each scan goes out with a length header. Bits 3 and 2: a prefix and
+/// an identifier of the code type go in front of the data.
 pub const REG_OUTPUT: u16 = 0x0060;
 pub const OUTPUT_FRAMED: u8 = 0x80;
+pub const OUTPUT_TYPED: u8 = 0x0C;
+/// Lengths of prefix (bits 7-4) and suffix, then the bytes of the prefix.
+pub const REG_PREFIX: u16 = 0x0062;
+pub const PREFIX_ONE_BYTE: u8 = 0x10;
+/// First of the registers that choose the code types.
+pub const REG_TYPES: u16 = 0x002E;
+/// All types on, from EAN-13 to Data Matrix: 1 reads a type, the pairs up to 255
+/// are its shortest and longest length. Interleaved 2 of 5 needs a shortest one,
+/// because a part of such a code also reads as a code. Off are the add-ons of EAN and UPC and
+/// the variants of Code 39, which change how a plain code reads.
+pub const ALL_TYPES: [u8; 33] = [
+    1, 0, 0, // EAN-13 and its add-ons
+    1, 0, 0, // EAN-8
+    1, 0, 0, // UPC-A
+    1, // UPC-E0
+    1, 0, 0, // UPC-E1
+    1, 0, 255, // Code 128
+    1, 0, 0, 0, 255, // Code 39, Code 32, full ASCII
+    1, 0, 255, // Code 93
+    1, 0, 255, // Codabar
+    1,   // QR
+    1, 4, 255, // Interleaved 2 of 5
+    1,   // PDF417
+    1,   // Data Matrix
+];
 
 /// Bytes in front of the part the CRC covers, in commands and replies.
 const HEAD_LEN: usize = 2;
 const COMMAND_HEAD: [u8; HEAD_LEN] = [0x7E, 0x00];
 const TYPE_READ: u8 = 0x07;
 const TYPE_WRITE: u8 = 0x08;
+const TYPE_SAVE: u8 = 0x09;
 /// First byte of a reply.
 pub const REPLY_MARK: u8 = 0x02;
 /// Reply head, the type "succeeded" and the length: one data byte.
@@ -68,6 +97,11 @@ pub fn write_command(register: u16, values: &[u8]) -> Vec<u8> {
     command(TYPE_WRITE, values.len() as u8, register, values)
 }
 
+/// The command that writes all running settings to the scanner's flash.
+pub fn save_command() -> Vec<u8> {
+    command(TYPE_SAVE, 1, 0, &[0])
+}
+
 /// Position and data byte of the first reply in `received`.
 pub fn find_reply(received: &[u8]) -> Option<(usize, u8)> {
     received
@@ -83,7 +117,7 @@ pub fn find_reply(received: &[u8]) -> Option<(usize, u8)> {
 mod tests {
     use super::*;
 
-    // Frames from the GM60 manual, sections 2.1.1 and 2.1.2.
+    // Frames from the GM60 manual, sections 2.1.1 to 2.1.3.
     #[test]
     fn commands_match_the_manual() {
         assert_eq!(
@@ -93,6 +127,10 @@ mod tests {
         assert_eq!(
             write_command(0x000A, &[0x3E]),
             [0x7E, 0x00, 0x08, 0x01, 0x00, 0x0A, 0x3E, 0x4C, 0xCF]
+        );
+        assert_eq!(
+            save_command(),
+            [0x7E, 0x00, 0x09, 0x01, 0x00, 0x00, 0x00, 0xDE, 0xC8]
         );
     }
 

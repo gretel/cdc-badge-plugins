@@ -2,6 +2,7 @@
 //! \brief The user's scanner settings, their storage form and the register
 //!        values that apply them. Pure, host-testable.
 
+use crate::code;
 use crate::scanner;
 use crate::session::Op;
 use alloc::vec;
@@ -388,6 +389,7 @@ impl Settings {
     pub fn commands(&self, duty: Duty) -> Vec<Op> {
         let bits = |register, bits, on| Op::Bits { register, bits, on };
         let framed = |on| bits(scanner::REG_OUTPUT, scanner::OUTPUT_FRAMED, on);
+        let typed = scanner::OUTPUT_FRAMED | scanner::OUTPUT_TYPED;
         let mut ops = vec![Op::Write(
             scanner::REG_SLEEP,
             self.sleep_registers(duty).to_vec(),
@@ -395,7 +397,12 @@ impl Settings {
         match duty {
             Duty::Scanning => {
                 ops.push(bits(scanner::REG_ENCODING, scanner::ENCODING_UTF8, true));
-                ops.push(framed(true));
+                ops.push(Op::Write(scanner::REG_TYPES, scanner::ALL_TYPES.to_vec()));
+                ops.push(Op::Write(
+                    scanner::REG_PREFIX,
+                    vec![scanner::PREFIX_ONE_BYTE, code::MARK],
+                ));
+                ops.push(bits(scanner::REG_OUTPUT, typed, true));
             }
             Duty::Lit => ops.push(framed(false)),
             Duty::Resting | Duty::Ready => {}

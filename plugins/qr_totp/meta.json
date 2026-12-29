@@ -1,6 +1,6 @@
 {
   "id": "qr_totp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": "skalinko",
   "icon_bitmap": "00007E7E42424A4242427E7E00000000000000007E7E42424A4242427E7E0000",
   "host_api_level_min": "0.9.4",
@@ -12,7 +12,7 @@
         "en": "QR reader"
       },
       "description": {
-        "en": "Reads QR codes with a GM60 or GM6x scanner on the Grove port: keeps the last 50, shows them as text or as a QR code, saves contacts and adds otpauth:// codes to the 2FA store."
+        "en": "Reads QR, Data Matrix, PDF417 and barcodes with a GM60 or GM6x scanner on the Grove port: keeps the last 50, shows them as text or as a QR code, saves contacts and adds otpauth:// codes to the 2FA store."
       }
     },
     "strings": {
@@ -93,6 +93,9 @@
       },
       "k_event": {
         "en": "Event"
+      },
+      "k_barcode": {
+        "en": "Barcode"
       },
       "k_text": {
         "en": "Text"

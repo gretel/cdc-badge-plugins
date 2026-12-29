@@ -1,5 +1,5 @@
 //! \file
-//! \brief QR reader: keeps the codes read by a GM6x scanner on the Grove pins,
+//! \brief QR reader: keeps the QR codes, matrix codes and barcodes read by a GM6x scanner on the Grove pins,
 //!        shows them as text or as a QR code, saves contacts and adds
 //!        otpauth:// codes to the badge's 2FA store.
 //!
@@ -18,6 +18,7 @@ extern crate alloc;
 
 #[cfg(target_arch = "wasm32")]
 mod app;
+pub mod code;
 pub mod collect;
 pub mod contact;
 pub mod history;

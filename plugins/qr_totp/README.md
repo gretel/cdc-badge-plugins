@@ -1,9 +1,24 @@
 # qr_totp (QR reader)
 
-Reads QR codes with a GM60 or GM6x UART barcode scanner (Hangzhou Grow) on the
-Grove pins. Keeps the last 50 codes, shows them as text or again as a QR code,
-saves contacts to the badge's received vCards, and adds `otpauth://totp/`
-codes to the badge's 2FA store.
+Reads QR codes, other matrix codes and barcodes with a GM60 or GM6x UART barcode
+scanner (Hangzhou Grow) on the Grove pins. Keeps the last 50 codes, shows them as
+text or as a QR code, saves contacts to the badge's received vCards, and adds
+`otpauth://totp/` codes to the badge's 2FA store.
+
+## Codes
+
+All types are on at the same time; the scanner tells them apart:
+
+- QR, Data Matrix, PDF417
+- EAN-13, EAN-8, UPC-A, UPC-E, Code 128 (also GS1-128), Code 39, Code 93, Codabar,
+  Interleaved 2 of 5 (from 4 digits on)
+
+The scanner cannot read Aztec codes, for example those on many train tickets, nor
+MaxiCode. The list names the type of a code with plain text ("EAN-13: 4006381333931");
+a link, contact, WiFi or 2FA code works the same in every type. EAN-13, EAN-8 and
+UPC-A are known by length and check digit, the other barcodes show as "Barcode",
+because the scanner mixes up their types. The parts of a GS1 code stand on lines of their own.
+Text that is not UTF-8 is read as Latin-1.
 
 ## Wiring
 
@@ -32,13 +47,13 @@ scanner's RXD unconnected when a strip shares the port.
 
 The scanner reads by itself while the plugin is open; the title shows its state
 (connecting, ready, paused). The list holds the scans only, the newest on top;
-the same code scanned again only updates the time of the newest entry. Y on an
+a code that is in the list already moves to the top with its new time. Y on an
 entry opens its menu:
 
 - **Show text**: time of the scan (when the clock is set) and the content.
   WiFi and contact codes show as named fields, everything else as scanned.
   Long codes have several pages.
-- **Show as QR code**: up to QR version 20, which is 858 bytes of text.
+- **Show as QR code**: the content as a QR code, whatever type was scanned; up to QR version 20, which is 858 bytes of text.
 - **Save contact**: see below.
 - **Add to 2FA**: see below.
 - **Delete**.
@@ -118,7 +133,7 @@ plugin throws these codes away and overwrites them; with the plugin closed
 nobody receives them. With the ring switched off or "light off", both rest the
 scanner instead.
 
-"Leave as it is" sends nothing when the plugin closes.
+"Leave as it is" leaves the scanner reading when the plugin closes.
 
 Automatic sleep is a function of the scanner, and it turns the ring off. It
 applies while the plugin is open, while the scanner rests in a pause and with
@@ -130,13 +145,19 @@ it, or open the plugin again.
 "Ready to scan" keeps the scanner reading with a dark ring after the plugin
 closes. It costs battery. See [Start by a scan](#start-by-a-scan).
 
-The plugin changes the running settings of the scanner only and never saves
-them there. A scanner that loses power has its own defaults back until the
-plugin is opened again.
+When the plugin closes, it saves the settings in the scanner, so that they
+outlast a loss of power and "ready to scan" works on after the scanner was
+unplugged. It writes the scanner's flash only when a setting changed or the
+scanner did not have them, for example a new one: open and close the plugin once
+after connecting it. The scanner always saves all its registers together, also
+those that somebody else changed. To get the factory settings back, scan the code
+"Reset" of the manual (section 2.3) and do not open the plugin afterwards.
 
 ## Start by a scan
 
 With "Plugin closed" set to "ready to scan", a scan opens the plugin.
+After every install or update open the plugin once and confirm its permissions; until
+then the badge ignores the scanner.
 
 - **Badge unlocked**: the plugin opens and handles the scan. While another
   plugin or a text input is in front, "QR code scanned" shows and the plugin opens

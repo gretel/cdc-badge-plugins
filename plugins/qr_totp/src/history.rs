@@ -3,6 +3,7 @@
 //!        one record per scan, so a new scan writes one record. Pure,
 //!        host-testable.
 
+use crate::code::Code;
 use crate::kind::stored_text;
 use crate::scan::wipe_string;
 use alloc::format;
@@ -17,11 +18,14 @@ pub const MAX_BYTES: usize = 48 * 1024;
 /// Time a scanned otpauth URI stays in RAM.
 pub const OTP_TTL_MS: u64 = 120_000;
 
-/// Record layout: format, id (u32 LE), Unix time (i64 LE), UTF-8 text.
-const FORMAT: u8 = 1;
+/// Record layout: format, id (u32 LE), Unix time (i64 LE), code type,
+/// UTF-8 text. A record of [`FORMAT_UNTYPED`] has no code type.
+const FORMAT: u8 = 2;
+const FORMAT_UNTYPED: u8 = 1;
 const ID_AT: usize = 1;
 const TIME_AT: usize = 5;
-const TEXT_AT: usize = 13;
+const CODE_AT: usize = 13;
+const TEXT_AT: usize = 14;
 /// No record is larger.
 pub const RECORD_MAX: usize = TEXT_AT + MAX_BYTES;
 
@@ -29,7 +33,11 @@ pub const RECORD_MAX: usize = TEXT_AT + MAX_BYTES;
 pub enum Body {
     /// Any code but a 2FA one. `slot` is the storage slot, `None` for a text
     /// that must not be stored.
-    Text { text: String, slot: Option<u8> },
+    Text {
+        text: String,
+        code: Code,
+        slot: Option<u8>,
+    },
     /// A 2FA code: what may be shown, and the URI (a secret) until it is wiped.
     Otp {
         info: OtpInfo,
@@ -106,7 +114,7 @@ impl Entry {
     /// RAM.
     pub fn record(&self) -> Option<(u8, Vec<u8>)> {
         let slot = self.slot()?;
-        let Body::Text { text, .. } = &self.body else {
+        let Body::Text { text, code, .. } = &self.body else {
             return None;
         };
         let text = stored_text(text)?;
@@ -114,19 +122,23 @@ impl Entry {
         out.push(FORMAT);
         out.extend_from_slice(&self.id.to_le_bytes());
         out.extend_from_slice(&self.at.to_le_bytes());
+        out.push(*code as u8);
         out.extend_from_slice(text.as_bytes());
         Some((slot, out))
     }
 
     fn from_record(slot: u8, record: &[u8]) -> Option<Self> {
-        if *record.first()? != FORMAT {
-            return None;
-        }
+        let (code, text_at) = match *record.first()? {
+            FORMAT => (Code::from_stored(*record.get(CODE_AT)?), TEXT_AT),
+            FORMAT_UNTYPED => (Code::Unknown, CODE_AT),
+            _ => return None,
+        };
         Some(Self {
             id: u32::from_le_bytes(record.get(ID_AT..TIME_AT)?.try_into().ok()?),
-            at: i64::from_le_bytes(record.get(TIME_AT..TEXT_AT)?.try_into().ok()?),
+            at: i64::from_le_bytes(record.get(TIME_AT..CODE_AT)?.try_into().ok()?),
             body: Body::Text {
-                text: String::from_utf8(record[TEXT_AT..].to_vec()).ok()?,
+                text: String::from_utf8(record[text_at..].to_vec()).ok()?,
+                code,
                 slot: Some(slot),
             },
         })
@@ -154,18 +166,22 @@ pub struct Added {
 #[derive(Default)]
 pub struct History {
     entries: Vec<Entry>,
+    /// Highest id given out, so that a scan that moved gets a new one.
+    last_id: u32,
 }
 
 impl History {
     pub const fn new() -> Self {
         Self {
             entries: Vec::new(),
+            last_id: 0,
         }
     }
 
     /// Adds a stored record; a broken one is left out.
     pub fn restore(&mut self, slot: u8, record: &[u8]) {
         if let Some(entry) = Entry::from_record(slot, record) {
+            self.last_id = self.last_id.max(entry.id);
             let at = self.entries.partition_point(|e| e.id > entry.id);
             self.entries.insert(at, entry);
         }
@@ -179,37 +195,26 @@ impl History {
         self.entries.iter().find(|e| e.id == id)
     }
 
-    /// Adds a scanned text, or only updates the newest scan when it is the
-    /// same.
-    pub fn add_text(&mut self, text: String, at: i64) -> Added {
+    /// Adds a scanned text. A scan with the same text moves to the front instead.
+    pub fn add_text(&mut self, text: String, code: Code, at: i64) -> Added {
         let stored = stored_text(&text);
-        if let Some(newest) = self.entries.first_mut() {
-            if let Body::Text { text: old, .. } = &mut newest.body {
-                // A stored WiFi code comes back without its password.
-                if *old == text || stored.as_ref() == Some(old) {
-                    wipe_string(old);
-                    *old = text;
-                    newest.at = at;
-                    return Added {
-                        id: newest.id,
-                        freed: Vec::new(),
-                    };
-                }
-            }
-        }
+        // A stored WiFi code comes back without its password.
+        let same = |e: &Entry| {
+            matches!(&e.body, Body::Text { text: old, .. }
+                if *old == text || stored.as_ref() == Some(old))
+        };
+        let freed = self.take(same);
         let slot = stored.map(|_| 0);
-        self.insert(at, Body::Text { text, slot })
+        self.insert(at, Body::Text { text, code, slot }, freed)
     }
 
-    /// Adds a 2FA code read at `now_ms`, or renews the newest scan when it is
-    /// for the same account.
+    /// Adds a 2FA code read at `now_ms` in place of an older one for the same
+    /// account.
     pub fn add_otp(&mut self, info: OtpInfo, uri: String, at: i64, now_ms: u64) -> Added {
         let account = info.account();
         let same =
             |e: &Entry| matches!(&e.body, Body::Otp { info, .. } if info.account() == account);
-        if self.entries.first().is_some_and(same) {
-            self.entries.remove(0);
-        }
+        let freed = self.take(same);
         self.insert(
             at,
             Body::Otp {
@@ -218,15 +223,25 @@ impl History {
                 until_ms: now_ms + OTP_TTL_MS,
                 added: false,
             },
+            freed,
         )
     }
 
+    /// Takes out the scan that matches and returns its slot.
+    fn take(&mut self, same: impl Fn(&Entry) -> bool) -> Vec<u8> {
+        let found = self.entries.iter().position(same);
+        found
+            .and_then(|i| self.entries.remove(i).slot())
+            .into_iter()
+            .collect()
+    }
+
     /// Puts a scan in front, drops the oldest ones past the limits and gives
-    /// a text to be stored a free slot.
-    fn insert(&mut self, at: i64, body: Body) -> Added {
-        let id = self.entries.first().map_or(0, |e| e.id) + 1;
+    /// a text to be stored a slot, one of `freed` first.
+    fn insert(&mut self, at: i64, body: Body, mut freed: Vec<u8>) -> Added {
+        self.last_id += 1;
+        let id = self.last_id;
         self.entries.insert(0, Entry { id, at, body });
-        let mut freed = Vec::new();
         while self.entries.len() > 1
             && (self.entries.len() > MAX_ENTRIES
                 || self.entries.iter().map(Entry::size).sum::<usize>() > MAX_BYTES)
@@ -236,8 +251,12 @@ impl History {
         let (new, old) = self.entries.split_at_mut(1);
         if let Body::Text { slot: Some(s), .. } = &mut new[0].body {
             // At most MAX_ENTRIES - 1 slots are taken, so one is free.
-            let free = (0..MAX_ENTRIES as u8).find(|s| old.iter().all(|e| e.slot() != Some(*s)));
-            *s = free.unwrap_or(0);
+            let free = |s: &u8| old.iter().all(|e| e.slot() != Some(*s));
+            *s = freed
+                .first()
+                .copied()
+                .or_else(|| (0..MAX_ENTRIES as u8).find(free))
+                .unwrap_or(0);
             freed.retain(|f| f != s);
         }
         Added { id, freed }
@@ -279,7 +298,7 @@ mod tests {
     use super::*;
 
     fn add(h: &mut History, text: &str) -> Added {
-        h.add_text(String::from(text), 7)
+        h.add_text(String::from(text), Code::Qr, 7)
     }
 
     fn info(name: &str) -> OtpInfo {
@@ -310,15 +329,21 @@ mod tests {
     }
 
     #[test]
-    fn newest_first_and_repeats_in_a_row_merge() {
+    fn a_repeat_moves_to_the_front() {
         let mut h = History::new();
-        let id = add(&mut h, "a").id;
-        let again = h.add_text("a".into(), 9);
-        assert_eq!(again, Added { id, freed: vec![] });
-        assert_eq!(h.get(id).unwrap().at, 9);
-        add(&mut h, "b");
+        let first = add(&mut h, "a").id;
+        for other in ["b", "c"] {
+            add(&mut h, other);
+        }
+        let slot = h.get(first).unwrap().slot();
+        let again = h.add_text("a".into(), Code::Qr, 9);
+        assert_eq!(texts(&h), ["a", "c", "b"]);
+        assert_eq!(again.freed, []);
+        let moved = h.get(again.id).unwrap();
+        assert_eq!((moved.at, moved.slot()), (9, slot));
+        assert_eq!(texts(&reload(&h)), ["a", "c", "b"]);
         add(&mut h, "a");
-        assert_eq!(texts(&h), ["a", "b", "a"]);
+        assert_eq!(texts(&h), ["a", "c", "b"]);
     }
 
     #[test]
@@ -364,6 +389,27 @@ mod tests {
     }
 
     #[test]
+    fn the_code_type_is_stored() {
+        let code = |h: &History| match &h.entries()[0].body {
+            Body::Text { code, .. } => *code,
+            Body::Otp { .. } => unreachable!(),
+        };
+        let mut h = History::new();
+        h.add_text("4006381333931".into(), Code::Barcode, 7);
+        assert_eq!(code(&reload(&h)), Code::Barcode);
+        let (slot, mut record) = h.entries()[0].record().unwrap();
+        record[0] = FORMAT_UNTYPED;
+        record.remove(CODE_AT);
+        let mut old = History::new();
+        old.restore(slot, &record);
+        assert_eq!(
+            (texts(&old), code(&old)),
+            (vec!["4006381333931"], Code::Unknown)
+        );
+        assert_eq!(old.entries()[0].at, 7);
+    }
+
+    #[test]
     fn broken_records_are_left_out() {
         let mut h = History::new();
         for bad in [vec![], vec![9; 40], vec![FORMAT, 1, 2]] {
@@ -381,7 +427,7 @@ mod tests {
         assert!(!record.windows(7).any(|w| w == b"hunter2"));
         let mut r = reload(&h);
         assert_eq!(texts(&r), ["WIFI:T:WPA;S:net;;"]);
-        assert_eq!(add(&mut r, FULL).id, id);
+        assert!(add(&mut r, FULL).id > id);
         assert_eq!(texts(&r), [FULL]);
     }
 

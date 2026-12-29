@@ -3,7 +3,7 @@
   "translations": {
     "de": {
       "meta.name": "QR-Leser",
-      "meta.description": "Liest QR-Codes mit einem GM60- oder GM6x-Scanner am Grove-Port: merkt sich die letzten 50, zeigt sie als Text oder als QR-Code, speichert Kontakte und legt otpauth://-Codes im 2FA-Speicher an.",
+      "meta.description": "Liest QR-Codes, Data Matrix, PDF417 und Strichcodes mit einem GM60- oder GM6x-Scanner am Grove-Port: merkt sich die letzten 50, zeigt sie als Text oder als QR-Code, speichert Kontakte und legt otpauth://-Codes im 2FA-Speicher an.",
       "not_set_up": "Scanner nimmt keine Einstellungen an",
       "no_uart": "Scanner-Port belegt oder fehlt",
       "migration": "Export-QR nicht unterstützt",
@@ -30,6 +30,7 @@
       "k_mail": "Mail",
       "k_sms": "SMS",
       "k_event": "Termin",
+      "k_barcode": "Strichcode",
       "k_text": "Text",
       "f_network": "Netz",
       "f_security": "Sicherheit",

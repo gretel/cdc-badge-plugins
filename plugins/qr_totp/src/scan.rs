@@ -60,10 +60,15 @@ pub fn hex_head(bytes: &[u8], n: usize) -> String {
 }
 
 /// The text of a scan: without byte order mark, white space around it and NUL
-/// bytes; bytes that are not UTF-8 show as U+FFFD.
+/// bytes. Bytes that are not UTF-8 are read as Latin-1, the other character set
+/// of codes without a mark for it.
 fn text_of(scan: &[u8]) -> String {
-    let text = String::from_utf8_lossy(scan);
-    let mut text = String::from(text.trim_start_matches('\u{FEFF}').trim());
+    let mut all = match core::str::from_utf8(scan) {
+        Ok(text) => String::from(text),
+        Err(_) => scan.iter().map(|b| char::from(*b)).collect(),
+    };
+    let mut text = String::from(all.trim_start_matches('\u{FEFF}').trim());
+    wipe_string(&mut all);
     text.retain(|c| c != '\0');
     text
 }
@@ -246,7 +251,7 @@ mod tests {
         assert_eq!(text(b"https://example.org/\r\n"), "https://example.org/");
         assert_eq!(text(b"\xEF\xBB\xBFa\r\nb\0\r"), "a\r\nb");
         assert_eq!(text(b"\\000026gr\xC3\xBCn\\\\x"), "gr\u{FC}n\\x");
-        assert_eq!(text(b"gr\xA8\xB9n"), "gr\u{FFFD}\u{FFFD}n");
+        assert_eq!(text(b"J\xF6rg M\xFCller"), "Jörg Müller");
         assert_eq!(text(b"\r\n"), "");
         assert_eq!(text(b"my otpauth notes"), "my otpauth notes");
     }

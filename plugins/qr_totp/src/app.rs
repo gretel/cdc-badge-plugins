@@ -2,6 +2,7 @@
 //! \brief Badge side of the QR reader: scanner, views, storage, settings and the
 //!        key_access consent flow. Built for the badge only.
 
+use crate::code::Code;
 use crate::collect::{Collector, Event};
 use crate::contact::Contact;
 use crate::history::{Added, Body, Entry, History, OtpInfo, MAX_ENTRIES, RECORD_MAX};
@@ -9,7 +10,7 @@ use crate::kind::{self, Kind, Wifi};
 use crate::repeat::RepeatGuard;
 use crate::scan::{self, wipe, wipe_string, Scan};
 use crate::scanner;
-use crate::session::{Session, Step};
+use crate::session::{Op, Session, Step};
 use crate::settings::{Duty, Effect, Item, Settings, BRIGHTNESSES, SPEEDS};
 use crate::text::{date_time, literal, pages};
 use alloc::format;
@@ -74,6 +75,9 @@ const KEY_LIST_MAX: usize = 1024;
 const LOADS_PER_TICK: usize = 5;
 const USUAL_RECORD: usize = 1024;
 const KEY_SETTINGS: &str = "scanner";
+/// Settings with which the scanner's own flash was written last. The number
+/// goes up with every change of the commands that the settings stand for.
+const KEY_SAVED: &str = "saved_1";
 const TOAST_MS: u16 = 2000;
 const SAVED_MS: u16 = 600;
 const HINT_MS: u32 = 6000;
@@ -182,11 +186,24 @@ fn empty_text(state: &str) -> &'static str {
     })
 }
 
+/// What a scan is: the kind of its content, and for plain text the type of the
+/// code.
+fn kind_name(code: Code, text: &str) -> &'static str {
+    match (Kind::of(text), code.name(text)) {
+        (Kind::Text, Some(name)) => name,
+        (Kind::Text, None) if code == Code::Barcode => tr_key("k_barcode"),
+        (kind, _) => tr_key(kind.key()),
+    }
+}
+
 fn entry_label(entry: &Entry) -> String {
     match &entry.body {
-        Body::Text { text, .. } => {
-            let kind = tr_key(Kind::of(text).key());
-            format!("{}: {}", kind, literal(&kind::title(text)))
+        Body::Text { text, code, .. } => {
+            format!(
+                "{}: {}",
+                kind_name(*code, text),
+                literal(&kind::title(text))
+            )
         }
         Body::Otp {
             info, uri, added, ..
@@ -338,9 +355,10 @@ fn store(added: &Added) -> Result<()> {
 /// Handles the bytes of one complete scan that arrived at Unix time `at` (0
 /// without a clock). Knows nothing about where the scan comes from.
 fn intake(raw: &[u8], at: i64) {
-    match scan::classify(raw) {
+    let (code, data) = Code::split(raw);
+    match scan::classify(data) {
         Scan::Uri(uri) => intake_otp(uri, at),
-        Scan::Text(text) => intake_text(text, at),
+        Scan::Text(text) => intake_text(text, code, at),
         Scan::Migration => reject("migration", ""),
         Scan::Hotp => reject("hotp", ""),
         Scan::Encoding { len, at, hex } => {
@@ -349,12 +367,12 @@ fn intake(raw: &[u8], at: i64) {
     }
 }
 
-fn intake_text(text: String, at: i64) {
+fn intake_text(text: String, code: Code, at: i64) {
     if text.is_empty() {
         return;
     }
     blink();
-    let added = STATE.borrow_mut().history.add_text(text, at);
+    let added = STATE.borrow_mut().history.add_text(text, code, at);
     if let Err(e) = store(&added) {
         log::error(TAG, &format!("scan not stored: {:?}", e));
         toast("not_stored", ui::UI_ICON_ERROR);
@@ -462,9 +480,11 @@ fn content_pages(entry: &Entry) -> Vec<String> {
         let line = |(key, value)| format!("{}: {}", tr_key(key), value);
         fields.into_iter().map(line).collect::<Vec<_>>().join("\n")
     };
-    let text = match &entry.body {
-        Body::Text { text, .. } => text.as_str(),
-        Body::Otp { info, .. } => return dated_pages(entry.at, &lines(info.lines())),
+    let (text, code) = match &entry.body {
+        Body::Text { text, code, .. } => (text.as_str(), *code),
+        Body::Otp { info, .. } => {
+            return dated_pages(entry.at, None, &lines(info.lines()));
+        }
     };
     let content = match Kind::of(text) {
         Kind::Wifi => Wifi::parse(text).map(|w| {
@@ -482,16 +502,21 @@ fn content_pages(entry: &Entry) -> Vec<String> {
         Kind::Contact => Contact::parse(text).map(|c| lines(c.lines())),
         _ => None,
     };
-    dated_pages(entry.at, content.as_deref().unwrap_or(text))
+    dated_pages(
+        entry.at,
+        code.name(text),
+        content.as_deref().unwrap_or(text),
+    )
 }
 
-/// Pages of a content below the time of the scan.
-fn dated_pages(at: i64, content: &str) -> Vec<String> {
-    if at > 0 {
-        let when = date_time(at, time::timezone_offset());
-        pages(&format!("{}\n{}", when, content))
-    } else {
+/// Pages of a content below the time of the scan and the type of the code.
+fn dated_pages(at: i64, code: Option<&str>, content: &str) -> Vec<String> {
+    let when = (at > 0).then(|| date_time(at, time::timezone_offset()));
+    let head: Vec<&str> = when.as_deref().into_iter().chain(code).collect();
+    if head.is_empty() {
         pages(content)
+    } else {
+        pages(&format!("{}\n{}", head.join("  "), content))
     }
 }
 
@@ -578,10 +603,10 @@ fn show_page(id: u32, page: usize) -> Result<()> {
             return Ok(());
         };
         let title = match &entry.body {
-            Body::Text { text, .. } => Kind::of(text).key(),
-            Body::Otp { .. } => "k_otp",
+            Body::Text { text, code, .. } => kind_name(*code, text),
+            Body::Otp { .. } => tr_key("k_otp"),
         };
-        (tr_key(title), content_pages(entry).into_iter().nth(page))
+        (title, content_pages(entry).into_iter().nth(page))
     };
     match body {
         Some(body) => cover_list(ui::push_info(title, literal(&body))),
@@ -757,22 +782,29 @@ fn toggle_rest() {
     render_state();
 }
 
-/// Sends the settings for the closed plugin and waits for the replies, because
-/// no tick follows.
-fn configure_closed(duty: Duty) {
+/// Whether the scanner's flash lacks the present settings: they changed since
+/// they were saved, or the scanner came back from a reset or is another one.
+fn needs_saving(st: &State) -> bool {
+    st.session.found_reset()
+        || !matches!(nvs::get_u32(KEY_SAVED), Ok(Some(saved)) if saved == st.settings.to_u32())
+}
+
+/// Sends the last commands and waits for the replies, because no tick follows.
+/// \return `true` when the scanner took them all.
+fn configure_closed(ops: Vec<Op>) -> bool {
     let start = time::uptime_ms();
     let mut st = STATE.borrow_mut();
-    let ops = st.settings.commands(duty);
     st.session.start(ops);
     loop {
         let now = time::uptime_ms();
         let last_rx = st.rx.last_rx_ms();
         match st.session.step(now, last_rx) {
-            Step::Done => return,
+            Step::Done => return true,
             Step::Send(bytes) => log::if_err(TAG, uart::write(&bytes, WRITE_MS)),
             Step::Wait if now - start < CLOSE_MAX_MS => {}
             Step::Wait | Step::Failed => {
-                return log::error(TAG, "scanner did not take the settings for closing");
+                log::error(TAG, "scanner did not take the settings for closing");
+                return false;
             }
         }
         // No longer than one reply, so that the read ends with it.
@@ -790,15 +822,24 @@ fn configure_closed(duty: Duty) {
     }
 }
 
-/// Leaves the scanner as set for the closed plugin, releases the port and
-/// wipes everything in RAM.
+/// Leaves the scanner as set for the closed plugin, also after it loses power,
+/// releases the port and wipes everything in RAM.
 fn close() {
-    let (link, when_closed) = {
+    let (link, ops, save, settings) = {
         let st = STATE.borrow();
-        (st.link, st.settings.closed_duty())
+        let mut ops = match (st.link, st.settings.closed_duty()) {
+            (Link::Ready | Link::Connecting, Some(duty)) => st.settings.commands(duty),
+            _ => Vec::new(),
+        };
+        // Only a scanner that has taken every setting may keep them.
+        let save = st.link == Link::Ready && needs_saving(&st);
+        if save {
+            ops.push(Op::Save);
+        }
+        (st.link, ops, save, st.settings.to_u32())
     };
-    if let (Link::Ready | Link::Connecting, Some(duty)) = (link, when_closed) {
-        configure_closed(duty);
+    if !ops.is_empty() && configure_closed(ops) && save {
+        log::if_err(TAG, nvs::set_u32(KEY_SAVED, settings));
     }
     if link != Link::Closed {
         log::if_err(TAG, uart::close());
