@@ -10,7 +10,7 @@ parameters and return semantics.
 
 The current level constants and packed value live in
 [`sdk/host_api.h`](../sdk/host_api.h) (`HOST_API_LEVEL_MAJOR/MINOR/PATCH/STR`,
-currently 0.9.3). A plugin declares the minimum it needs in `meta.json` as
+currently 0.9.4). A plugin declares the minimum it needs in `meta.json` as
 `MAJOR.MINOR` or `MAJOR.MINOR.PATCH` (a missing patch is 0):
 
 ```json
@@ -19,11 +19,11 @@ currently 0.9.3). A plugin declares the minimum it needs in `meta.json` as
 
 The host loads the plugin only if `plugin_major == host_major` and
 `(plugin_minor, plugin_patch) <= (host_minor, host_patch)`, minor first; the
-refusal names the full level, e.g. "needs host API 0.9.4". The module's exports
+refusal names the full level, e.g. "needs host API 0.9.5". The module's exports
 `plugin_required_api_major`, `_minor` and the optional `_patch` (0 without it)
 are checked the same way; the SDK's `plugin_main!` emits all three. A plugin
 that uses a function of a patch level declares that level: the speech output
-description (`host_ui_desc_*`, `host_ui_announce`, `host_ui_set_list_item_alt`) needs 0.9.3. A plugin with a lower level loads unchanged; the permission page before its first start warns that it targets an older level. Pre-1.0, treat any minor bump as potentially breaking - rebuild your plugin against the new SDK.
+description (`host_ui_desc_*`, `host_ui_announce`, `host_ui_set_list_item_alt`) needs 0.9.3, the triggers `uart_trigger` and `gpio_trigger` need 0.9.4. A plugin with a lower level loads unchanged; the permission page before its first start warns that it targets an older level. Pre-1.0, treat any minor bump as potentially breaking - rebuild your plugin against the new SDK.
 
 ## Function families
 

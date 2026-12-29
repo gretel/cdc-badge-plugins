@@ -10,6 +10,11 @@
 //! and the plugin reads its own bytes back. The receive
 //! buffer holds `ffi::HOST_UART_RX_BUFFER` bytes; bytes arriving while it is
 //! full are lost.
+//!
+//! With `capabilities.uart_trigger` in the manifest the firmware starts the
+//! plugin when a device on its RX pin sends a frame. `open` that pin in
+//! `plugin_on_enter`; [`read`] then returns the waiting frame, header included,
+//! before the bytes of the line. Older firmware ignores the entry.
 
 use crate::{check, ffi, Error, Result};
 

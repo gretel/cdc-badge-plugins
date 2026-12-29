@@ -112,7 +112,7 @@ pub(super) fn render(st: &MyDayState, cx: &Cx, p: &mut dyn Painter) -> Graphics 
         } else if n + 1 < shown {
             dotted_rule(p, 0, y + ROW_RULE_DY, SEL_W);
         }
-        event_row(p, cx, i, y, false, false);
+        event_row(p, cx, i, y, false, (false, false));
     }
     let hidden = rest.len() - shown;
     if hidden > 0 {

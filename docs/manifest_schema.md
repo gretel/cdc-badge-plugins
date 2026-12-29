@@ -120,6 +120,8 @@ for what each one allows, how it is enforced, and the behavioral flags
   "vfat": false,
   "pixel_strip": false,
   "uart": false,
+  "uart_trigger": { "rx": 3, "baud": 9600, "heads": [3, 4] },
+  "gpio_trigger": { "pin": 2, "edge": "falling", "pull": "up", "debounce_ms": 20 },
   "spi": false,
   "background": true,
   "autoload": false,
@@ -142,6 +144,8 @@ for what each one allows, how it is enforced, and the behavioral flags
 |-------|------|---------|
 | `wifi`, `ble`, `http`, `socket`, `net_listen`, `display_lowlevel`, `usb_cdc`, `vfat`, `vcard`, `alarm`, `key_access`, `pixel_strip`, `uart`, `spi`, `ui_exclusive` | bool | Gate the matching host API family. `pixel_strip`, `uart` and `spi` also need their pins granted (`grove`, `sao` or a pin list). |
 | `background`, `autoload`, `prevent_sleep` | bool | Behavioral flags. |
+| `uart_trigger` | object | Starts the plugin when a device on GPIO `rx` sends a frame: one of the 1 to 4 bytes `heads`, a 16-bit length (high byte first), then 1 to 7089 data bytes, 8N1 at `baud` (9600 to 115200). Needs `uart` and the pin granted. See [capabilities.md](capabilities.md#start-by-a-device-or-a-pin). |
+| `gpio_trigger` | object | Starts the plugin when GPIO `pin` changes: `edge` is `rising` or `falling`, `pull` is `up`, `down` or `none`, and the optional `debounce_ms` (0 to 1000, default 20) is how long the level has to last. Needs the pin granted; not the `rx` pin of `uart_trigger`. See [capabilities.md](capabilities.md#start-by-a-device-or-a-pin). |
 | `grove`, `sao` | bool | Hardware port shortcuts. |
 | `rmem` | string[] | Named secure-memory slots (1-15 chars). Requires `nvs_namespace`. |
 | `ecc` | string[] | Named ECC key slots (1-15 chars). |

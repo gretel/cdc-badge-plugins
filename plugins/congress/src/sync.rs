@@ -6,7 +6,7 @@ use crate::consts::{
     MASTO_ID_MAX, POSTS_MAX, SCHEDULE_MAX_AGE_S,
 };
 use crate::core::civil::{civil_from_days, SECS_PER_DAY, SECS_PER_HOUR, SECS_PER_MIN};
-use crate::core::hash::{fnv1a64, FNV_SEED};
+use crate::core::hash::{body_hash, fnv1a64, FNV_SEED};
 use crate::info::posts::{parse_statuses, split_account, Post};
 use crate::info::weather::{merge_forecast, parse_current, Weather};
 use crate::info::InfoCache;
@@ -131,7 +131,7 @@ async fn read_feed(
     *hash = fnv1a64(*hash, url.as_bytes());
     let mut parser = IcalParser::new(DESC_MAX, offset_s);
     stream(src, url, &ICAL_HEADERS, &mut |c| {
-        *hash = fnv1a64(*hash, c);
+        *hash = body_hash(*hash, c);
         parser.feed(c, &mut *on_event);
     })
     .await?;

@@ -110,6 +110,9 @@ pub const ROW_TIME_BOX_H: i16 = SMALL_H + 2;
 pub const DAY_ROWS: usize = ((FOOTER_Y - BODY_Y) / ROW_H) as usize;
 pub const DAY_PAGE_ROWS: usize = DAY_ROWS;
 
+// Search results: date, time and room of the selection above the list.
+pub const RESULTS_INFO_Y: i16 = HEADER_H + (BODY_Y - HEADER_H - SMALL_H) / 2;
+
 // Start menu: one framed entry per row between header and footer.
 pub const START_ENTRIES: i16 = 3;
 pub const START_ROW_H: i16 = 26;

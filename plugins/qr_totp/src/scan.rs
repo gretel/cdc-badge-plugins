@@ -1,6 +1,7 @@
 //! \file
-//! \brief Turns the raw bytes of one scanner read into an otpauth URI or a
-//!        reason why it is not one. Pure functions, host-testable.
+//! \brief Turns the raw bytes of one scan into an otpauth URI, a reason why
+//!        that cannot be used, or the text of any other code. Pure functions,
+//!        host-testable.
 
 use alloc::format;
 use alloc::string::String;
@@ -15,8 +16,8 @@ pub enum Scan {
     Migration,
     /// An `otpauth://hotp/...` URI; the badge stores TOTP only.
     Hotp,
-    /// Not an otpauth URI; diagnostics from [`describe`].
-    NotOtp(String),
+    /// Any other code: its text, empty for a scan without content.
+    Text(String),
     /// Not valid UTF-8: length, offset of the first bad byte, and up to four
     /// bytes from there in hex.
     Encoding { len: usize, at: usize, hex: String },
@@ -58,16 +59,13 @@ pub fn hex_head(bytes: &[u8], n: usize) -> String {
     out
 }
 
-/// Diagnostics for a scan that is not usable: length, the first bytes in hex
-/// and, only when no secret can be in it, the start as text.
-pub fn describe(scan: &[u8]) -> String {
-    let hex = hex_head(scan, 6);
-    if find_ci(scan, b"secret").is_some() {
-        format!("{} B [{}]", scan.len(), hex)
-    } else {
-        let shown = String::from_utf8_lossy(&scan[..scan.len().min(30)]);
-        format!("{} B [{}] {}", scan.len(), hex, shown)
-    }
+/// The text of a scan: without byte order mark, white space around it and NUL
+/// bytes; bytes that are not UTF-8 show as U+FFFD.
+fn text_of(scan: &[u8]) -> String {
+    let text = String::from_utf8_lossy(scan);
+    let mut text = String::from(text.trim_start_matches('\u{FEFF}').trim());
+    text.retain(|c| c != '\0');
+    text
 }
 
 /// Removes the ECI escape the GM60 puts in front of codes that carry an ECI
@@ -116,7 +114,7 @@ fn classify_uri(scan: &[u8]) -> Scan {
                 wipe(&mut fixed);
                 return result;
             }
-            return Scan::NotOtp(describe(scan));
+            return Scan::Text(text_of(scan));
         }
     };
     let body = &scan[start..];
@@ -143,7 +141,7 @@ fn classify_uri(scan: &[u8]) -> Scan {
         return Scan::Hotp;
     }
     if find_ci(head, b"otpauth://") != Some(0) {
-        return Scan::NotOtp(describe(body));
+        return Scan::Text(text_of(scan));
     }
     Scan::Uri(String::from(text))
 }
@@ -240,19 +238,17 @@ mod tests {
     }
 
     #[test]
-    fn other_code_shown() {
-        match classify(b"https://example.org/") {
-            Scan::NotOtp(d) => assert!(d.ends_with("https://example.org/"), "{}", d),
+    fn other_code_is_text() {
+        let text = |raw: &[u8]| match classify(raw) {
+            Scan::Text(t) => t,
             other => panic!("{:?}", other),
-        }
-    }
-
-    #[test]
-    fn other_code_with_secret_hidden() {
-        match classify(b"https://example.org/?secret=JBSWY3DPEHPK3PXP") {
-            Scan::NotOtp(d) => assert!(!d.contains("JBSWY3DP"), "{}", d),
-            other => panic!("{:?}", other),
-        }
+        };
+        assert_eq!(text(b"https://example.org/\r\n"), "https://example.org/");
+        assert_eq!(text(b"\xEF\xBB\xBFa\r\nb\0\r"), "a\r\nb");
+        assert_eq!(text(b"\\000026gr\xC3\xBCn\\\\x"), "gr\u{FC}n\\x");
+        assert_eq!(text(b"gr\xA8\xB9n"), "gr\u{FFFD}\u{FFFD}n");
+        assert_eq!(text(b"\r\n"), "");
+        assert_eq!(text(b"my otpauth notes"), "my otpauth notes");
     }
 
     #[test]

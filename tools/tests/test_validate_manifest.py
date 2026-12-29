@@ -67,13 +67,50 @@ class IconTest(unittest.TestCase):
                 vm.check_icon(manifest)
 
 
+class UartTriggerTest(unittest.TestCase):
+    TRIGGER = {"rx": 3, "baud": 9600, "heads": [3, 4]}
+
+    def test_valid(self):
+        vm.check_capabilities("probe", {"uart": True, "grove": True, "uart_trigger": self.TRIGGER})
+        vm.check_capabilities("probe", {"uart": True, "gpio_pins": [3], "uart_trigger": self.TRIGGER})
+
+    def test_invalid(self):
+        for caps in ({"grove": True}, {"uart": True, "gpio_pins": [4]}):
+            with self.assertRaises(vm.ManifestError, msg=caps):
+                vm.check_capabilities("probe", {**caps, "uart_trigger": self.TRIGGER})
+        for change in ({"baud": 4800}, {"heads": []}, {"heads": [256]}, {"heads": [1, 2, 3, 4, 5]}, {"tx": 2}):
+            with self.assertRaises(vm.ManifestError, msg=change):
+                vm.check_capabilities("probe", {"uart": True, "grove": True,
+                                                "uart_trigger": {**self.TRIGGER, **change}})
+
+
+class GpioTriggerTest(unittest.TestCase):
+    TRIGGER = {"pin": 3, "edge": "falling", "pull": "up"}
+
+    def check(self, caps, **change):
+        vm.check_capabilities("probe", {**caps, "gpio_trigger": {**self.TRIGGER, **change}})
+
+    def test_valid(self):
+        self.check({"grove": True})
+        self.check({"gpio_pins": [7]}, pin=7, edge="rising", pull="none", debounce_ms=0)
+        self.check({"grove": True, "uart": True, "uart_trigger": UartTriggerTest.TRIGGER}, pin=2)
+
+    def test_invalid(self):
+        for change in ({"pin": 0}, {"pin": 7}, {"edge": "any"}, {"pull": "strong"}, {"debounce_ms": 1001}, {"level": 1}):
+            with self.assertRaises(vm.ManifestError, msg=change):
+                self.check({"grove": True}, **change)
+        for caps in ({}, {"grove": True, "uart": True, "uart_trigger": UartTriggerTest.TRIGGER}):
+            with self.assertRaises(vm.ManifestError, msg=caps):
+                self.check(caps)
+
+
 class ApiLevelTest(unittest.TestCase):
     def test_levels_the_host_provides(self):
-        for level in ("0.9", "0.9.0", "0.9.3", "0.8.7"):
+        for level in ("0.9", "0.9.0", "0.9.3", "0.9.4", "0.8.7"):
             vm.check_api_level(level)
 
     def test_newer_or_malformed_levels(self):
-        for level in ("0.9.4", "0.10", "1.0", "0.9.", "0.9.3.1", ".9", "0", "0.9.x", "0.9.65536", ""):
+        for level in ("0.9.5", "0.10", "1.0", "0.9.", "0.9.3.1", ".9", "0", "0.9.x", "0.9.65536", ""):
             with self.assertRaises(vm.ManifestError, msg=level):
                 vm.check_api_level(level)
 

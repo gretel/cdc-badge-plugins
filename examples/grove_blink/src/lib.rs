@@ -1,5 +1,6 @@
 //! \file
-//! \brief Grove blink: toggle GPIO 2 (Grove SIG0) from a list view.
+//! \brief Grove blink: toggle GPIO 2 (Grove SIG0) from a list view or with a
+//!        button between GPIO 3 (Grove SIG1) and GND.
 //!
 //! Demonstrates a GPIO output capability and a simple plugin_on_action
 //! loop. Y picks the toggle item, N exits the plugin.
@@ -8,7 +9,9 @@
 //!   - declaring and using a capability (`grove`) in `meta.json`,
 //!   - holding mutable plugin state across callbacks with a `static`,
 //!   - building an interactive list view with `ui::ListBuilder`,
-//!   - reacting to a user selection through `plugin_on_action`.
+//!   - reacting to a user selection through `plugin_on_action`,
+//!   - starting by a pin: `gpio_trigger` in `meta.json` opens the closed
+//!     plugin when the button is pressed, and that press toggles the LED too.
 
 // Plugins always run in `no_std`. See `hello_world` for context.
 #![no_std]
@@ -36,18 +39,31 @@ const TAG: &str = "grove_blink";
 // the connector.
 const PIN: u8 = gpio::pins::GROVE_0;
 
+// The button, the pin of `gpio_trigger` in `meta.json`.
+const BUTTON: u8 = gpio::pins::GROVE_1;
+
 // Action IDs are arbitrary `u32` values we choose. They are tagged onto
 // UI elements when we build them and arrive back in `plugin_on_action`
 // so we can tell *which* element the user activated. Numbering them as
 // named constants is clearer than passing raw `1`, `2`, ... through the
 // code.
 const ACTION_TOGGLE: u32 = 1;
+const ACTION_BUTTON: u32 = 2;
 
 // We need to remember "is the LED currently on?" between calls. The
 // lifecycle hooks are separate `extern "C"` functions, so locals do not
 // persist; we need a `static` for that. `PluginCell` from the SDK makes a
 // `static` mutable: `get` reads a copy, `set` replaces the value.
 static STATE: PluginCell<bool> = PluginCell::new(false);
+
+// Reports every press of the button as `ACTION_BUTTON`. After a start by the
+// button the watch fires once for the press that started the plugin, with
+// `gpio::WATCH_STARTED` set in `user_data`.
+fn watch_button() -> Result<()> {
+    gpio::set_direction(BUTTON, gpio::Direction::Input)?;
+    gpio::set_pull(BUTTON, gpio::Pull::Up)?;
+    gpio::watch(BUTTON, Some(gpio::Edge::Falling), ACTION_BUTTON)
+}
 
 /// \brief Lifecycle hook fired once when the plugin is loaded.
 ///
@@ -71,6 +87,7 @@ pub extern "C" fn plugin_init() -> i32 {
     // every host call it returns a `Result`; `log::if_err` writes a failure
     // to the serial log, since an entry point has no caller to hand it to.
     log::if_err(TAG, gpio::write(PIN, false));
+    log::if_err(TAG, watch_button());
     0
 }
 
@@ -85,6 +102,7 @@ pub extern "C" fn plugin_init() -> i32 {
 #[no_mangle]
 pub extern "C" fn plugin_deinit() -> i32 {
     log::if_err(TAG, gpio::release(PIN));
+    log::if_err(TAG, gpio::release(BUTTON));
     0
 }
 
@@ -148,7 +166,7 @@ pub extern "C" fn plugin_on_exit() -> i32 {
     0
 }
 
-/// \brief Action dispatch for the toggle list item.
+/// \brief Action dispatch for the toggle list item and the button.
 //
 // The firmware calls this whenever the user activates a UI element we
 // tagged with an action ID. Parameters:
@@ -161,9 +179,8 @@ pub extern "C" fn plugin_on_exit() -> i32 {
 // argument warning while keeping the parameter names for readability.
 #[no_mangle]
 pub extern "C" fn plugin_on_action(action_id: u32, _idx: u32, _user_data: u32) -> i32 {
-    // Single action means a single arm; a `match` would be overkill
-    // here. As soon as you add a second action ID, switch to `match`.
-    if action_id == ACTION_TOGGLE {
+    // Both ways to toggle do the same.
+    if matches!(action_id, ACTION_TOGGLE | ACTION_BUTTON) {
         // Flip the stored state and capture the new value so we can
         // write it to GPIO.
         let next = !STATE.get();

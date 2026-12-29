@@ -8,8 +8,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{
-    day_state, my_plan_day, schedule_open, Cx, DayState, DetailState, EmptyKind, InfoState,
-    MyDayState, Screen, StartState,
+    advance, day_state, my_plan_day, results, schedule_open, Cx, DayState, DetailState, EmptyKind,
+    InfoState, Jump, MyDayState, ResultsState, Screen, StartState,
 };
 use crate::core::civil::{local_to_utc, SECS_PER_MIN};
 use crate::friends::book::Friend;
@@ -454,8 +454,27 @@ pub fn screens(f: &Fixture) -> Vec<(&'static str, &'static str, Screen)> {
             ..today.clone()
         }),
     ));
-    v.push(("day", "end", Screen::Day(DayState { sel: last, ..today })));
+    v.push((
+        "day",
+        "end",
+        Screen::Day(DayState {
+            sel: last,
+            ..today.clone()
+        }),
+    ));
+    for (state, jump) in [("jump1", Jump::First), ("jump2", Jump::Second(1))] {
+        let day = DayState {
+            jump,
+            ..today.clone()
+        };
+        v.push(("day", state, Screen::Day(day)));
+    }
     v.push(("day", "empty", Screen::Day(DayState::default())));
+    let mut found = Screen::Results(results(&cx, "a", None));
+    v.push(("results", "searching", found.clone()));
+    while f.model.schedule().is_some() && !advance(&mut found, &cx) {}
+    v.push(("results", "found", found));
+    v.push(("results", "none", Screen::Results(ResultsState::default())));
     for d in 1..days {
         v.push(("day", "day2", Screen::Day(day_state(&cx, d))));
         v.push(("myday", "day2", Screen::MyDay(MyDayState { day: d })));
@@ -505,6 +524,8 @@ pub fn screens(f: &Fixture) -> Vec<(&'static str, &'static str, Screen)> {
         ("syncing", EmptyKind::Syncing),
         ("nothing", EmptyKind::NothingMine),
         ("nothingday", EmptyKind::NothingDay),
+        ("nothingfound", EmptyKind::NothingFound),
+        ("searching", EmptyKind::Searching),
         ("noinfo", EmptyKind::NoInfo),
     ] {
         v.push(("empty", state, Screen::Empty(k)));

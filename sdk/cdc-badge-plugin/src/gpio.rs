@@ -88,6 +88,10 @@ pub fn release(pin: u8) -> Result<()> {
     check(unsafe { ffi::host_gpio_release(pin) })
 }
 
+/// \brief Flag in the `user_data` of a [`watch`] action: the pin started the
+///        plugin (`capabilities.gpio_trigger` in the manifest).
+pub const WATCH_STARTED: u32 = ffi::HOST_GPIO_WATCH_STARTED as u32;
+
 /// \brief Edge a [`watch`] reacts to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Edge {
@@ -113,6 +117,11 @@ impl Edge {
 /// sees its own writes. All edges until the next plugin tick (50 ms) merge
 /// into one action with the level at delivery. The watch ends with
 /// [`release`] or the plugin's unload.
+///
+/// With `capabilities.gpio_trigger` in the manifest the firmware starts the
+/// plugin when that pin changes. The first watch on the pin then fires once at
+/// the next tick, with the level that started the plugin and [`WATCH_STARTED`]
+/// in `user_data`. Older firmware ignores the manifest entry.
 /// \param pin       Pin number from the manifest.
 /// \param edge      Edge to react to, `None` to stop.
 /// \param action_id Action fired on an edge.

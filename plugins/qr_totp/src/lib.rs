@@ -1,14 +1,14 @@
 //! \file
-//! \brief QR TOTP import: reads otpauth:// QR codes from a GM60 scanner on
-//!        the Grove pins and adds them to the badge's 2FA store.
+//! \brief QR reader: keeps the codes read by a GM6x scanner on the Grove pins,
+//!        shows them as text or as a QR code, saves contacts and adds
+//!        otpauth:// codes to the badge's 2FA store.
 //!
-//! Wiring (Raspberry Pi header labels): GM60 TXD -> GV1 (GPIO 3, our RX),
-//! GM60 RXD -> GV0 (GPIO 2, our TX), GND -> GND, VCC -> 3V3. The GM60 sends
-//! each decoded code as plain text at 9600 8N1, followed by CR by default.
+//! Wiring (Raspberry Pi header labels): scanner TXD -> GV1 (GPIO 3, our RX),
+//! scanner RXD -> GV0 (GPIO 2, our TX), GND -> GND, VCC -> 3V3.
 //!
-//! Every add goes through the firmware's key_access consent flow: the badge
-//! shows account and issuer, asks for Y and the badge PIN, and reports the
-//! outcome back to `plugin_on_action`. The plugin never sees a stored
+//! Every 2FA code goes through the firmware's key_access consent flow: the
+//! badge shows account and issuer, asks for Y and the badge PIN, and reports
+//! the outcome back to `plugin_on_action`. The plugin never sees a stored
 //! secret or a code.
 
 // no_std only on the badge; host-side `cargo test` builds against std.
@@ -18,5 +18,13 @@ extern crate alloc;
 
 #[cfg(target_arch = "wasm32")]
 mod app;
+pub mod collect;
+pub mod contact;
+pub mod history;
+pub mod kind;
 pub mod repeat;
 pub mod scan;
+pub mod scanner;
+pub mod session;
+pub mod settings;
+pub mod text;

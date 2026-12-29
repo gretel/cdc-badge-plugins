@@ -48,6 +48,31 @@ Examples:
 | `host_sao_eeprom_*` | `sao: true` (uses I2C1 0x50 transparently) |
 | `host_nvs_*` | always permitted, but isolated to the declared `nvs_namespace`; within the [storage limits](#storage-limits) |
 
+## Start by a device or a pin
+
+A plugin with `uart_trigger` starts when a device on its receive pin sends a
+frame, for example a QR scanner. One with `gpio_trigger` starts when a pin
+changes its level, for example by a button or a motion sensor. The firmware
+listens while nobody holds the pin, also in light sleep, and keeps one event for
+2 minutes. The unlocked badge starts the plugin; the locked badge shows an alert
+that asks to unlock, and the plugin starts after the PIN.
+
+There is no host call for it. The plugin learns the reason through the calls it
+uses anyway:
+
+- After a frame it opens the UART on that pin in `plugin_on_enter`, and
+  `host_uart_read` returns the waiting frame, header included, before the bytes
+  of the line. A frame that wakes the badge from light sleep is cut: the device
+  has to send it again within 3 s. The frame the plugin read last counts again
+  only after it was away for 2 s.
+- After a pin event it watches the pin in `plugin_init` or `plugin_on_enter`. The
+  next tick fires that action once with `HOST_GPIO_WATCH_STARTED`
+  (`gpio::WATCH_STARTED`) set in `user_data`. See `examples/grove_blink`.
+
+For each of the two the first installed plugin that declares it, that the user
+allowed and left switched on, gets the events. Both need host API
+level 0.9.4.
+
 ## Storage limits
 
 NVS and file storage are limited per plugin. A write past a limit fails with

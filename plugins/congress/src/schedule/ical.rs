@@ -1,8 +1,10 @@
 //! \file
 //! \brief Streaming iCal (RFC 5545 subset) parser fed in arbitrary byte chunks.
 
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
+use memchr::{memchr, memchr2};
 
 use crate::consts::{
     CAT_NOT_RECORDED, CAT_OFFICIAL, ICAL_CATEGORIES_MAX, ICAL_DEFAULT_DURATION_S,
@@ -67,24 +69,33 @@ impl IcalParser {
 
     /// \brief Consume the next body chunk; `out` is called for every completed event.
     pub fn feed(&mut self, chunk: &[u8], out: &mut dyn FnMut(IcalEvent)) {
-        for &b in chunk {
-            match b {
-                b'\r' => {}
-                b'\n' => self.at_line_start = true,
-                _ => {
-                    if self.at_line_start {
-                        self.at_line_start = false;
-                        if b == b' ' || b == b'\t' {
-                            continue;
-                        }
-                        self.flush(out);
-                    }
-                    if self.line.len() < ICAL_LINE_MAX {
-                        self.line.push(b);
-                    }
-                }
+        let mut rest = chunk;
+        while !rest.is_empty() {
+            let end = memchr2(b'\r', b'\n', rest).unwrap_or(rest.len());
+            self.text(&rest[..end], out);
+            if rest.get(end) == Some(&b'\n') {
+                self.at_line_start = true;
+            }
+            rest = rest.get(end + 1..).unwrap_or_default();
+        }
+    }
+
+    /// \brief Append `text`, which holds no line break, to the pending line; at a line start it continues the
+    ///        line when folded, else it begins the next one.
+    fn text(&mut self, mut text: &[u8], out: &mut dyn FnMut(IcalEvent)) {
+        let Some(first) = text.first() else {
+            return;
+        };
+        if self.at_line_start {
+            self.at_line_start = false;
+            if matches!(first, b' ' | b'\t') {
+                text = &text[1..];
+            } else {
+                self.flush(out);
             }
         }
+        let room = ICAL_LINE_MAX - self.line.len();
+        self.line.extend_from_slice(&text[..text.len().min(room)]);
     }
 
     /// \brief Whether `BEGIN:VCALENDAR` was seen, i.e. the body is an iCal calendar.
@@ -118,7 +129,7 @@ impl IcalParser {
         };
         let name_end = head.iter().position(|&c| c == b';').unwrap_or(head.len());
         let name = &head[..name_end];
-        let value = String::from_utf8_lossy(value);
+        let value = lossy(value);
         let kind = value.trim();
         let (is_begin, is_end) = (
             name.eq_ignore_ascii_case(b"BEGIN"),
@@ -214,20 +225,25 @@ fn split_property(line: &[u8]) -> Option<(&[u8], &[u8])> {
     None
 }
 
+/// \brief `String::from_utf8_lossy` with the fast whole-slice check for valid text.
+fn lossy(b: &[u8]) -> Cow<'_, str> {
+    core::str::from_utf8(b).map_or_else(|_| String::from_utf8_lossy(b), Cow::Borrowed)
+}
+
 fn unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut it = s.chars();
-    while let Some(c) = it.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
+    let mut rest = s;
+    while let Some(i) = memchr(b'\\', rest.as_bytes()) {
+        out.push_str(&rest[..i]);
+        let mut it = rest[i + 1..].chars();
         match it.next() {
             Some('n' | 'N') => out.push('\n'),
             Some(o) => out.push(o),
             None => {}
         }
+        rest = it.as_str();
     }
+    out.push_str(rest);
     out
 }
 
@@ -302,19 +318,17 @@ fn parse_time(v: &str, offset_s: i32) -> Option<i64> {
 
 /// \brief Drop the hub link preamble, then cut to `max` bytes on a char boundary.
 fn clean_description(desc: &str, max: usize) -> String {
-    let mut lines = desc.split('\n');
-    if let (Some(first), Some("")) = (lines.next(), lines.next()) {
-        if first.contains("://") {
-            let mut tail: Vec<&str> = lines.collect();
-            if let Some(h) = tail.first() {
-                if h.chars().count() < ICAL_HEADING_MAX_CHARS && h.ends_with(':') {
-                    tail.remove(0);
-                }
+    let mut text = desc;
+    if let Some((first, rest)) = desc.split_once('\n') {
+        if (rest.is_empty() || rest.starts_with('\n')) && first.contains("://") {
+            text = rest.get(1..).unwrap_or_default();
+            let (heading, body) = text.split_once('\n').unwrap_or((text, ""));
+            if heading.ends_with(':') && heading.chars().count() < ICAL_HEADING_MAX_CHARS {
+                text = body;
             }
-            return String::from(truncate_utf8(&tail.join("\n"), max));
         }
     }
-    String::from(truncate_utf8(desc, max))
+    String::from(truncate_utf8(text, max))
 }
 
 #[cfg(test)]

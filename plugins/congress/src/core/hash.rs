@@ -11,9 +11,35 @@ pub fn fnv1a64(seed: u64, bytes: &[u8]) -> u64 {
         .fold(seed, |h, &b| (h ^ u64::from(b)).wrapping_mul(FNV_PRIME))
 }
 
+/// \brief Continue a change-detection hash over `bytes`, eight bytes per round. The result depends on how a body
+///        is split into calls; the pieces of equal bodies have to be equal.
+pub fn body_hash(seed: u64, bytes: &[u8]) -> u64 {
+    const ROTATE: u32 = 23;
+    let (words, rest) = bytes.as_chunks::<{ size_of::<u64>() }>();
+    let h = words.iter().fold(seed, |h, w| {
+        (h.rotate_left(ROTATE) ^ u64::from_le_bytes(*w)).wrapping_mul(FNV_PRIME)
+    });
+    fnv1a64(h, rest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn body_hash_sees_every_changed_byte() {
+        let body: Vec<u8> = (0..61).collect();
+        let h = body_hash(FNV_SEED, &body);
+        assert_eq!(h, body_hash(FNV_SEED, &body));
+        for i in 0..body.len() {
+            for j in i + 1..body.len() {
+                let mut changed = body.clone();
+                changed[i] ^= 1;
+                changed[j] ^= 1;
+                assert_ne!(h, body_hash(FNV_SEED, &changed), "{i} {j}");
+            }
+        }
+    }
 
     #[test]
     fn known_vectors() {

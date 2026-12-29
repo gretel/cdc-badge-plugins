@@ -2,55 +2,65 @@
 //! \brief Holds back a code the scanner reads again and again while it stays
 //!        in front of it. Pure, host-testable.
 
-use alloc::string::String;
+use crate::collect::Event;
 
-/// A read of the same account within this time of its last read counts as
-/// the same pass in front of the scanner. Must be longer than the interval
-/// at which the scanner reads the same code again in continuous mode.
+/// A read of the same code within this time of its last read counts as the
+/// same pass in front of the scanner. Must be longer than the interval at
+/// which the scanner reads the same code again in continuous mode.
 pub const GAP_MS: u64 = 5000;
+/// Codes watched at a time, for several of them in front of the scanner and
+/// for reads that fail now and then.
+const WATCHED: usize = 4;
 
-/// The account of the last handled scan and when the scanner last saw it.
+/// What was read, as a hash, so that no secret stays here, and when last.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Seen {
+    hash: u64,
+    last_ms: u64,
+}
+
 #[derive(Default)]
 pub struct RepeatGuard {
-    label: String,
-    last_ms: u64,
+    seen: [Option<Seen>; WATCHED],
+}
+
+/// FNV-1a, 64 bits.
+fn hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01B3)
+    })
 }
 
 impl RepeatGuard {
     pub const fn new() -> Self {
         Self {
-            label: String::new(),
-            last_ms: 0,
+            seen: [None; WATCHED],
         }
     }
 
-    /// Remembers `label` as handled at `now_ms`.
-    pub fn arm(&mut self, label: &str, now_ms: u64) {
-        self.label.clear();
-        self.label.push_str(label);
-        self.last_ms = now_ms;
-    }
-
-    /// Restarts the gap at `now_ms`, for the moment a request ends.
-    pub fn touch(&mut self, now_ms: u64) {
-        self.last_ms = now_ms;
-    }
-
-    /// Forgets the last account.
-    pub fn clear(&mut self) {
-        self.label.clear();
-    }
-
-    /// `true` when `label` is the account handled last and was read within
-    /// [`GAP_MS`]; the gap then starts again at `now_ms`.
-    pub fn is_repeat(&mut self, label: &str, now_ms: u64) -> bool {
-        if self.label.is_empty()
-            || self.label != label
-            || now_ms.saturating_sub(self.last_ms) >= GAP_MS
-        {
-            return false;
+    /// `true` for the first of a run of equal events, `false` while it goes on.
+    /// Each repeat restarts the gap at `now_ms`.
+    pub fn admits(&mut self, event: &Event, now_ms: u64) -> bool {
+        let hash = match event {
+            Event::Scan(bytes) => hash(bytes),
+            Event::TooLong => 1,
+            Event::Incomplete => 2,
+            Event::Reply(_) => return true,
+        };
+        let now = Some(Seen {
+            hash,
+            last_ms: now_ms,
+        });
+        let known = |s: &&mut Option<Seen>| s.is_some_and(|s| s.hash == hash);
+        if let Some(slot) = self.seen.iter_mut().find(known) {
+            let last_ms = slot.map_or(0, |s| s.last_ms);
+            *slot = now;
+            return now_ms.saturating_sub(last_ms) >= GAP_MS;
         }
-        self.last_ms = now_ms;
+        // An empty slot, else the one not seen for the longest time.
+        if let Some(slot) = self.seen.iter_mut().min_by_key(|s| s.map(|s| s.last_ms)) {
+            *slot = now;
+        }
         true
     }
 }
@@ -58,44 +68,93 @@ impl RepeatGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collect::{Collector, IDLE_MS, MAX_SCAN};
+    use alloc::vec::Vec;
 
-    #[test]
-    fn empty_guard_lets_everything_through() {
-        let mut g = RepeatGuard::new();
-        assert!(!g.is_repeat("", 0));
-        assert!(!g.is_repeat("Test: alice", 0));
+    /// Interval at which the scanner reads a held code again.
+    const REREAD_MS: u64 = 1000;
+
+    fn scan(text: &str) -> Event {
+        Event::Scan(text.as_bytes().to_vec())
+    }
+
+    /// Bytes as the scanner sends them, with the length header.
+    fn frame(text: &str) -> Vec<u8> {
+        let length = (text.len() as u16).to_be_bytes();
+        [&[0x04], &length[..], text.as_bytes()].concat()
+    }
+
+    /// Admitted events while the scanner sends `reads` in turn for a minute.
+    fn admitted(reads: &[Vec<u8>]) -> usize {
+        let (mut rx, mut guard) = (Collector::new(), RepeatGuard::new());
+        let mut count = 0;
+        for i in 0..60 {
+            let start = i * REREAD_MS;
+            rx.feed(&reads[i as usize % reads.len()], start);
+            for now in [start, start + IDLE_MS] {
+                while let Some(event) = rx.poll(now) {
+                    count += usize::from(guard.admits(&event, now));
+                }
+            }
+        }
+        count
     }
 
     #[test]
-    fn same_account_held_while_read_again() {
-        let mut g = RepeatGuard::new();
-        g.arm("Test: alice", 1000);
-        assert!(g.is_repeat("Test: alice", 1000 + GAP_MS - 1));
-        // Each read restarts the gap, so a code left in front stays held.
-        assert!(g.is_repeat("Test: alice", 1000 + 2 * GAP_MS - 2));
+    fn held_code_of_any_kind_counts_once() {
+        for text in [
+            "hello",
+            "https://example.org/",
+            "WIFI:T:WPA;S:net;P:secret;;",
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:A\r\nEND:VCARD\r\n",
+            "MECARD:N:Doe,Jane;;",
+            "otpauth://totp/Test:alice?secret=JBSWY3DPEHPK3PXP&issuer=Test",
+            "otpauth://totp/Test:alice?issuer=Test",
+            "otpauth://hotp/x?secret=JBSWY3DPEHPK3PXP&counter=1",
+            "otpauth-migration://offline?data=AAAA",
+        ] {
+            assert_eq!(admitted(&[frame(text)]), 1, "{}", text);
+            assert_eq!(admitted(&[text.as_bytes().to_vec()]), 1, "{}", text);
+        }
     }
 
     #[test]
-    fn same_account_passes_after_gap() {
-        let mut g = RepeatGuard::new();
-        g.arm("Test: alice", 1000);
-        assert!(!g.is_repeat("Test: alice", 1000 + GAP_MS));
+    fn failing_reads_count_once() {
+        let too_long = alloc::vec![b'1'; MAX_SCAN + 100];
+        let cut = frame("hello")[..5].to_vec();
+        assert_eq!(admitted(&[too_long]), 1);
+        assert_eq!(admitted(&[cut.clone()]), 1);
+        // A held code with a failing read now and then: one of each.
+        assert_eq!(admitted(&[frame("hello"), frame("hello"), cut]), 2);
     }
 
     #[test]
-    fn other_account_passes() {
-        let mut g = RepeatGuard::new();
-        g.arm("Test: alice", 1000);
-        assert!(!g.is_repeat("Test: bob", 1001));
+    fn two_codes_side_by_side_count_once_each() {
+        assert_eq!(admitted(&[frame("a"), frame("b")]), 2);
     }
 
     #[test]
-    fn touch_restarts_gap_and_clear_forgets() {
+    fn code_passes_again_after_the_gap() {
         let mut g = RepeatGuard::new();
-        g.arm("Test: alice", 0);
-        g.touch(60_000);
-        assert!(g.is_repeat("Test: alice", 60_000 + GAP_MS - 1));
-        g.clear();
-        assert!(!g.is_repeat("Test: alice", 60_000 + GAP_MS - 1));
+        assert!(g.admits(&scan("a"), 0));
+        assert!(!g.admits(&scan("a"), GAP_MS - 1));
+        assert!(g.admits(&scan("b"), GAP_MS));
+        assert!(g.admits(&scan("a"), 2 * GAP_MS - 1));
+    }
+
+    #[test]
+    fn the_code_seen_longest_ago_makes_room() {
+        let mut g = RepeatGuard::new();
+        for (i, text) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
+            assert!(g.admits(&scan(text), i as u64));
+        }
+        assert!(!g.admits(&scan("b"), 10));
+        assert!(g.admits(&scan("a"), 11));
+    }
+
+    #[test]
+    fn replies_always_pass() {
+        let mut g = RepeatGuard::new();
+        assert!(g.admits(&Event::Reply(0), 0) && g.admits(&Event::Reply(0), 1));
     }
 }

@@ -11,11 +11,13 @@ pub mod layout;
 mod myday;
 #[cfg(test)]
 mod render_tests;
+mod results;
 mod start;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::consts::SEARCH_STEP_EVENTS;
 use crate::core::civil::{local_to_utc, to_local};
 use crate::gfx::paint::Painter;
 use crate::gfx::text::{truncate, width, wrap, Font};
@@ -24,18 +26,24 @@ use crate::i18n::{fill, fmt_day, fmt_day_time, fmt_hhmm, Tr};
 use crate::model::Model;
 use crate::schedule::model::{Event, Schedule};
 use crate::schedule::query::{self, Day};
+use crate::schedule::search::Search;
 use cdc_badge_plugin::describe;
 use layout::*;
 
+const KEY_SEARCH: u8 = 0;
 const KEY_PAGE_UP: u8 = 1;
 const KEY_UP: u8 = 2;
 const KEY_MENU: u8 = 3;
 const KEY_PREV: u8 = 4;
+const KEY_JUMP: u8 = 5;
 const KEY_NEXT: u8 = 6;
 const KEY_PAGE_DOWN: u8 = 7;
 const KEY_DOWN: u8 = 8;
 const KEY_HELP: u8 = 9;
 const NOON_H: u8 = 12;
+const HOURS_PER_DAY: u8 = 24;
+/// First digit an hour of two digits can start with.
+const HOUR_TENS_MAX: u8 = 2;
 const LINES_ALL: usize = usize::MAX;
 const HELP_PARAGRAPH: &str = "\n\n";
 
@@ -54,6 +62,7 @@ pub enum HelpTopic {
     Day,
     Detail,
     MyDay,
+    Results,
     Info,
 }
 
@@ -70,6 +79,8 @@ pub enum Action {
     AlarmDialog(usize),
     /// Start a manual sync.
     Sync,
+    /// Ask for a search text.
+    Search,
     Help(HelpTopic),
 }
 
@@ -79,6 +90,8 @@ pub enum EmptyKind {
     Syncing,
     NothingMine,
     NothingDay,
+    NothingFound,
+    Searching,
     NoInfo,
 }
 
@@ -112,16 +125,40 @@ impl StartEntry {
 
 const _: () = assert!(StartEntry::ALL.len() == START_ENTRIES as usize);
 
+/// \brief Hour being typed in the schedule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Jump {
+    #[default]
+    Off,
+    /// Nothing typed yet.
+    First,
+    /// Holds the typed tens digit.
+    Second(u8),
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DayState {
     pub day: usize,
     pub list: Vec<usize>,
     pub sel: usize,
+    pub jump: Jump,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MyDayState {
     pub day: usize,
+}
+
+/// \brief Events that match `query`; `list` is shown when the search is complete.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResultsState {
+    pub query: String,
+    pub list: Vec<usize>,
+    pub sel: usize,
+    /// The search while it runs.
+    pub search: Option<Search>,
+    /// Key of the event to select when the search is complete.
+    pub selected: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -142,6 +179,7 @@ pub enum Screen {
     Start(StartState),
     Day(DayState),
     MyDay(MyDayState),
+    Results(ResultsState),
     Info(InfoState),
     Detail(DetailState),
     Empty(EmptyKind),
@@ -156,7 +194,18 @@ pub struct Cx<'a> {
     pub tr: &'a dyn Tr,
 }
 
-/// \brief Day screen of congress day `day` with the initial selection at the first event ending after now.
+/// \brief Position in `list`, which is in start order, of the first event with the latest start up to `now`. Events
+///        that run for many hours do not hold it back.
+fn now_position(s: &Schedule, list: &[usize], now: i64) -> usize {
+    let started = list.partition_point(|&i| s.events[i].start <= now);
+    let Some(&latest) = started.checked_sub(1).and_then(|n| list.get(n)) else {
+        return 0;
+    };
+    let start = s.events[latest].start;
+    list.partition_point(|&i| s.events[i].start < start)
+}
+
+/// \brief Day screen of congress day `day`: today opens at the current time, another day at its first event.
 pub fn day_state(cx: &Cx, day: usize) -> DayState {
     let Some(s) = cx.data.schedule() else {
         return DayState::default();
@@ -168,9 +217,14 @@ pub fn day_state(cx: &Cx, day: usize) -> DayState {
     let list = query::day_events(s, d, cx.data.official_only, cx.offset_s);
     let sel = cx
         .now
-        .and_then(|now| list.iter().position(|&i| s.events[i].end > now))
-        .unwrap_or(0);
-    DayState { day, list, sel }
+        .filter(|&now| query::day_of(now, cx.offset_s) == *d)
+        .map_or(0, |now| now_position(s, &list, now));
+    DayState {
+        day,
+        list,
+        sel,
+        jump: Jump::Off,
+    }
 }
 
 /// \brief Index of today's congress day; `None` without clock or when today is no congress day.
@@ -182,16 +236,13 @@ fn today_day(cx: &Cx) -> Option<usize> {
         .position(|d| *d == today)
 }
 
-/// \brief Schedule as it opens: today with the running or next event selected; without events today the
-///        first congress day from its first event.
+/// \brief Schedule as it opens: today at the current time; without events today the first congress day from its
+///        first event.
 pub fn schedule_open(cx: &Cx) -> DayState {
     today_day(cx)
         .map(|d| day_state(cx, d))
         .filter(|st| !st.list.is_empty())
-        .unwrap_or_else(|| DayState {
-            sel: 0,
-            ..day_state(cx, 0)
-        })
+        .unwrap_or_else(|| day_state(cx, 0))
 }
 
 /// \brief Day My plan opens on: today while it has items to come, else the first day with items, else the
@@ -204,12 +255,83 @@ pub fn my_plan_day(cx: &Cx) -> usize {
         .unwrap_or(0)
 }
 
+/// \brief Results screen that starts a search in the whole schedule, whatever the filter shows; `advance` runs it.
+pub fn results(cx: &Cx, query: &str, selected: Option<u64>) -> ResultsState {
+    ResultsState {
+        query: query.to_string(),
+        search: cx.data.schedule().map(|_| Search::new(query)),
+        selected,
+        ..Default::default()
+    }
+}
+
+/// \brief Run the next part of the work a screen has left. A complete search selects its `selected` event, else the
+///        first one ending after now.
+/// \return Whether the screen has to be drawn again.
+pub fn advance(s: &mut Screen, cx: &Cx) -> bool {
+    let (Screen::Results(st), Some(sched)) = (s, cx.data.schedule()) else {
+        return false;
+    };
+    let Some(search) = st.search.as_mut() else {
+        return false;
+    };
+    if !search.step(sched, SEARCH_STEP_EVENTS, &mut st.list) {
+        return false;
+    }
+    st.search = None;
+    let position = |f: &dyn Fn(&Event) -> bool| st.list.iter().position(|&i| f(&sched.events[i]));
+    st.sel = st
+        .selected
+        .take()
+        .and_then(|key| position(&|e| e.key == key))
+        .or_else(|| cx.now.and_then(|now| position(&|e| e.end > now)))
+        .unwrap_or(0);
+    true
+}
+
+/// \brief Key of the event selected in a list screen.
+pub fn selected_key(s: &Screen, cx: &Cx) -> Option<u64> {
+    let i = *match s {
+        Screen::Day(st) => st.list.get(st.sel),
+        Screen::Results(st) if st.search.is_some() => return st.selected,
+        Screen::Results(st) => st.list.get(st.sel),
+        _ => None,
+    }?;
+    cx.data.schedule()?.events.get(i).map(|e| e.key)
+}
+
+/// \brief A schedule view as it opens; other screens as in `rebuild`.
+pub fn reopen(s: &Screen, cx: &Cx) -> Screen {
+    match s {
+        Screen::Day(_) => StartEntry::Schedule.open(cx),
+        Screen::MyDay(_) => StartEntry::MyPlan.open(cx),
+        _ => rebuild(s, None, cx),
+    }
+}
+
+/// \brief Screen state after the filter or the info changed while the schedule stayed: results do not depend on them.
+pub fn refresh(s: &Screen, cx: &Cx) -> Screen {
+    match s {
+        Screen::Results(_) => s.clone(),
+        _ => rebuild(s, selected_key(s, cx), cx),
+    }
+}
+
 /// \brief Top-level screen state clamped to the current data: days, lists and posts that no longer exist are
-/// replaced by the nearest valid ones. Start, detail and empty screens are returned unchanged.
-pub fn rebuild(s: &Screen, cx: &Cx) -> Screen {
+/// replaced by the nearest valid ones. A list keeps the event with key `selected` selected while it has it; a search
+/// starts again. Start, detail and empty screens are returned unchanged.
+pub fn rebuild(s: &Screen, selected: Option<u64>, cx: &Cx) -> Screen {
     let last_day = day_count(cx).saturating_sub(1);
     match s {
-        Screen::Day(st) => Screen::Day(day_state(cx, st.day.min(last_day))),
+        Screen::Day(st) => {
+            let mut new = day_state(cx, st.day.min(last_day));
+            if let (Some(key), Some(sched)) = (selected, cx.data.schedule()) {
+                let at = new.list.iter().position(|&i| sched.events[i].key == key);
+                new.sel = at.unwrap_or(new.sel);
+            }
+            Screen::Day(new)
+        }
+        Screen::Results(st) => Screen::Results(results(cx, &st.query, selected)),
         Screen::MyDay(st) => Screen::MyDay(MyDayState {
             day: st.day.min(last_day),
         }),
@@ -231,6 +353,7 @@ pub fn help(tr: &dyn Tr, t: HelpTopic) -> (String, String) {
         HelpTopic::Day => ("help_title_day", "help_day", true),
         HelpTopic::Detail => ("help_title_detail", "help_detail", true),
         HelpTopic::MyDay => ("help_title_my_day", "help_my_day", true),
+        HelpTopic::Results => ("help_title_results", "help_results", false),
         HelpTopic::Info => ("help_title_info", "help_info", false),
     };
     let mut body = tr.tr(keys);
@@ -248,6 +371,7 @@ fn topic(s: &Screen) -> HelpTopic {
         Screen::Start(_) | Screen::Empty(_) => HelpTopic::Start,
         Screen::Day(_) => HelpTopic::Day,
         Screen::MyDay(_) => HelpTopic::MyDay,
+        Screen::Results(_) => HelpTopic::Results,
         Screen::Info(_) => HelpTopic::Info,
         Screen::Detail(_) => HelpTopic::Detail,
     }
@@ -282,18 +406,65 @@ fn step(v: &mut usize, up: bool, max: usize) -> Action {
     move_to(v, to)
 }
 
-fn key_day(st: &mut DayState, cx: &Cx, k: Key) -> Action {
-    let last = st.list.len().saturating_sub(1);
+/// \brief Select the first event of the shown day that starts at the full hour `hour` or later, else the last one.
+fn jump_to_hour(st: &mut DayState, cx: &Cx, hour: u8) {
+    let (Some(s), Some(day)) = (cx.data.schedule(), day_at(cx, st.day)) else {
+        return;
+    };
+    let t = query::hour_of_day(&day, hour, cx.offset_s);
+    st.sel = st
+        .list
+        .partition_point(|&i| s.events[i].start < t)
+        .min(st.list.len().saturating_sub(1));
+}
+
+/// \brief Key while an hour is typed: two digits, or one above `HOUR_TENS_MAX`, jump to that hour. Y takes a single
+///        digit as the hour and goes to now without one. N cancels.
+fn key_jump(st: &mut DayState, cx: &Cx, k: Key) -> Action {
+    match (core::mem::take(&mut st.jump), k) {
+        (Jump::First, Key::Digit(d)) if d <= HOUR_TENS_MAX => st.jump = Jump::Second(d),
+        (Jump::First, Key::Digit(d)) => jump_to_hour(st, cx, d),
+        (Jump::First, Key::Yes) => {
+            if today_day(cx).is_some() {
+                *st = schedule_open(cx);
+            }
+        }
+        (Jump::Second(tens), Key::Digit(d)) => match tens * 10 + d {
+            hour if hour < HOURS_PER_DAY => jump_to_hour(st, cx, hour),
+            _ => st.jump = Jump::Second(tens),
+        },
+        (Jump::Second(hour), Key::Yes) => jump_to_hour(st, cx, hour),
+        (_, Key::No) | (Jump::Off, _) => {}
+    }
+    Action::Redraw
+}
+
+/// \brief Key in a list of events: select by row or page, open the selected event.
+fn key_list(sel: &mut usize, list: &[usize], k: Key) -> Action {
+    let last = list.len().saturating_sub(1);
     match k {
-        Key::Digit(KEY_UP) => step(&mut st.sel, true, last),
-        Key::Digit(KEY_DOWN) => step(&mut st.sel, false, last),
+        Key::Digit(KEY_UP) => step(sel, true, last),
+        Key::Digit(KEY_DOWN) => step(sel, false, last),
         Key::Digit(KEY_PAGE_UP) => {
-            let to = st.sel.saturating_sub(DAY_PAGE_ROWS);
-            move_to(&mut st.sel, to)
+            let to = sel.saturating_sub(DAY_PAGE_ROWS);
+            move_to(sel, to)
         }
         Key::Digit(KEY_PAGE_DOWN) => {
-            let to = (st.sel + DAY_PAGE_ROWS).min(last);
-            move_to(&mut st.sel, to)
+            let to = (*sel + DAY_PAGE_ROWS).min(last);
+            move_to(sel, to)
+        }
+        Key::Yes => list
+            .get(*sel)
+            .map_or(Action::None, |&i| Action::OpenDetail(i)),
+        _ => Action::None,
+    }
+}
+
+fn key_day(st: &mut DayState, cx: &Cx, k: Key) -> Action {
+    match k {
+        Key::Digit(KEY_JUMP) if !st.list.is_empty() => {
+            st.jump = Jump::First;
+            Action::Redraw
         }
         Key::Digit(d @ (KEY_PREV | KEY_NEXT)) => {
             let mut day = st.day;
@@ -303,11 +474,7 @@ fn key_day(st: &mut DayState, cx: &Cx, k: Key) -> Action {
             }
             action
         }
-        Key::Yes => st
-            .list
-            .get(st.sel)
-            .map_or(Action::None, |&i| Action::OpenDetail(i)),
-        _ => Action::None,
+        _ => key_list(&mut st.sel, &st.list, k),
     }
 }
 
@@ -395,7 +562,7 @@ fn back(s: &mut Screen) -> Action {
     let entry = match s {
         Screen::Detail(_) => return Action::Back,
         Screen::Start(_) => return Action::Exit,
-        Screen::Day(_) => StartEntry::Schedule,
+        Screen::Day(_) | Screen::Results(_) => StartEntry::Schedule,
         Screen::Info(_) => StartEntry::Info,
         Screen::MyDay(_) | Screen::Empty(_) => StartEntry::MyPlan,
     };
@@ -407,8 +574,14 @@ fn back(s: &mut Screen) -> Action {
 
 /// \brief Handle one key: changes only the screen state and says what the app must do.
 pub fn key(s: &mut Screen, cx: &Cx, k: Key) -> Action {
+    if let Screen::Day(st) = s {
+        if st.jump != Jump::Off {
+            return key_jump(st, cx, k);
+        }
+    }
     match k {
         Key::Digit(KEY_MENU) => return Action::Menu,
+        Key::Digit(KEY_SEARCH) => return Action::Search,
         Key::Digit(KEY_HELP) => return Action::Help(topic(s)),
         Key::No => return back(s),
         _ => {}
@@ -429,9 +602,10 @@ pub fn key(s: &mut Screen, cx: &Cx, k: Key) -> Action {
         },
         Screen::Day(st) => key_day(st, cx, k),
         Screen::MyDay(st) => key_my_day(st, cx, k),
+        Screen::Results(st) if st.search.is_none() => key_list(&mut st.sel, &st.list, k),
         Screen::Info(st) => key_info(st, cx, k),
         Screen::Detail(st) => key_detail(st, cx, k),
-        Screen::Empty(_) => Action::None,
+        Screen::Results(_) | Screen::Empty(_) => Action::None,
     }
 }
 
@@ -462,6 +636,7 @@ fn header_text(s: &Screen, cx: &Cx) -> String {
         Screen::Start(_) => start::title(cx),
         Screen::Day(st) => titled(cx, "name_schedule", &day(day_at(cx, st.day))),
         Screen::MyDay(st) => titled(cx, "name_my_plan", &day(day_at(cx, st.day))),
+        Screen::Results(st) => titled(cx, "name_search", &st.query),
         Screen::Info(_) => titled(cx, "name_info", &info::header(cx)),
         Screen::Empty(_) => cx.tr.tr("title_plugin"),
         Screen::Detail(st) => {
@@ -509,7 +684,7 @@ fn running(cx: &Cx, e: &Event) -> bool {
 /// \brief What a drawn screen shows only as graphics.
 #[derive(Default)]
 pub(super) struct Graphics {
-    /// Event whose symbols the screen shows: the selected one of a day, the next one of "My day", the shown one
+    /// Event whose symbols the screen shows: the selected one of a list, the next one of "My day", the shown one
     /// of a detail.
     pub event: Option<usize>,
     /// "My day" blocks and conflicts the timeline shows.
@@ -521,9 +696,9 @@ pub(super) struct Graphics {
 ///        changed alt text is announced after a key, so scrolling a day reads the selected event. `None` for a
 ///        screen without such graphics.
 fn alt(s: &Screen, cx: &Cx, g: &Graphics) -> Option<String> {
-    // A day list names its selected event first, with time and title.
+    // A list names its selected event first, with time and title.
     let (fav, selected) = match s {
-        Screen::Day(_) => (true, true),
+        Screen::Day(_) | Screen::Results(_) => (true, true),
         Screen::MyDay(_) => (false, false),
         Screen::Detail(_) => (true, false),
         _ => return None,
@@ -533,7 +708,11 @@ fn alt(s: &Screen, cx: &Cx, g: &Graphics) -> Option<String> {
     if let Some(i) = g.event {
         let e = sched.events.get(i)?;
         if selected {
-            parts.push(alloc::format!("{} {}", hhmm(cx, e.start), e.title));
+            let time = match s {
+                Screen::Results(_) => day_time(cx, e.start),
+                _ => hhmm(cx, e.start),
+            };
+            parts.push(alloc::format!("{time} {}", e.title));
             if running(cx, e) {
                 parts.push(cx.tr.tr("a11y_running"));
             }
@@ -588,6 +767,8 @@ fn empty_kind(s: &Screen, cx: &Cx) -> Option<EmptyKind> {
         _ if no_schedule => Some(EmptyKind::NoData),
         Screen::MyDay(st) if myday::items(cx, st.day).is_empty() => Some(EmptyKind::NothingMine),
         Screen::Day(st) if st.list.is_empty() => Some(EmptyKind::NothingDay),
+        Screen::Results(st) if st.search.is_some() => Some(EmptyKind::Searching),
+        Screen::Results(st) if st.list.is_empty() => Some(EmptyKind::NothingFound),
         _ => None,
     };
     missing.map(|k| {
@@ -630,6 +811,7 @@ pub fn render(s: &Screen, cx: &Cx, p: &mut dyn Painter) -> Option<String> {
         Screen::Empty(_) => return None,
         Screen::Day(st) => day::render(st, cx, p),
         Screen::MyDay(st) => myday::render(st, cx, p),
+        Screen::Results(st) => results::render(st, cx, p),
         Screen::Detail(st) => detail::render(st, cx, p),
     };
     alt(s, cx, &graphics)
@@ -696,7 +878,7 @@ mod tests {
         Screen::Day(DayState {
             day: 0,
             list: (0..n).collect(),
-            sel: 0,
+            ..Default::default()
         })
     }
 
@@ -741,6 +923,7 @@ mod tests {
         for (view, entry) in [
             (Screen::MyDay(Default::default()), StartEntry::MyPlan),
             (day_with(3), StartEntry::Schedule),
+            (Screen::Results(Default::default()), StartEntry::Schedule),
             (Screen::Info(Default::default()), StartEntry::Info),
             (Screen::Empty(EmptyKind::NoData), StartEntry::MyPlan),
         ] {
@@ -778,16 +961,19 @@ mod tests {
     }
 
     #[test]
-    fn no_key_cycles_the_top_screens() {
+    fn search_key_works_on_every_screen() {
         let m = model();
         for mut s in [
             Screen::Start(StartState::default()),
             day_with(3),
             Screen::MyDay(Default::default()),
+            Screen::Results(Default::default()),
             Screen::Info(Default::default()),
+            detail(0),
+            Screen::Empty(EmptyKind::NoData),
         ] {
             let before = s.clone();
-            assert_eq!(key(&mut s, &cx(&m), Key::Digit(0)), Action::None);
+            assert_eq!(key(&mut s, &cx(&m), Key::Digit(0)), Action::Search);
             assert_eq!(s, before);
         }
     }
@@ -828,7 +1014,7 @@ mod tests {
         let mut s = Screen::Day(DayState {
             day: 0,
             list: (0..20).collect(),
-            sel: 0,
+            ..Default::default()
         });
         key(&mut s, &cx(&m), Key::Digit(7));
         assert_eq!(sel(&s), layout::DAY_PAGE_ROWS);
@@ -869,9 +1055,147 @@ mod tests {
     fn day_state_initial_selection() {
         let m = model();
         assert_eq!(day_state(&cx_at(&m, at(28, 11, 20)), 0).sel, 1);
-        assert_eq!(day_state(&cx_at(&m, at(28, 23, 0)), 0).sel, 0);
+        assert_eq!(day_state(&cx_at(&m, at(28, 11, 55)), 0).sel, 1);
+        assert_eq!(day_state(&cx_at(&m, at(28, 8, 0)), 0).sel, 0);
+        assert_eq!(day_state(&cx_at(&m, at(28, 23, 0)), 0).sel, 3);
+        assert_eq!(day_state(&cx_at(&m, at(29, 2, 0)), 0).sel, 3);
+        assert_eq!(day_state(&cx_at(&m, at(29, 12, 0)), 0).sel, 0);
         assert_eq!(day_state(&cx_at(&m, None), 0).sel, 0);
         assert_eq!(day_state(&cx(&m), 9), DayState::default());
+    }
+
+    #[test]
+    fn events_running_all_day_do_not_hold_the_selection_back() {
+        let mut m = model();
+        let mut s = m.schedule().unwrap().clone();
+        s.events[0].end = at(28, 22, 0).unwrap();
+        m.set_schedule(s);
+        assert_eq!(schedule_open(&cx_at(&m, at(28, 12, 20))).sel, 2);
+    }
+
+    #[test]
+    fn selection_is_the_first_of_the_events_starting_together() {
+        let mut m = model();
+        let mut s = m.schedule().unwrap().clone();
+        s.events[2].start = s.events[1].start;
+        m.set_schedule(s);
+        assert_eq!(schedule_open(&cx_at(&m, at(28, 12, 20))).sel, 1);
+    }
+
+    #[test]
+    fn jump_goes_to_the_typed_hour() {
+        let m = model();
+        let c = cx_at(&m, at(28, 11, 20));
+        let after = |keys: &[Key]| {
+            let mut s = Screen::Day(day_state(&c, 1));
+            assert_eq!(key(&mut s, &c, Key::Digit(5)), Action::Redraw);
+            for &k in keys {
+                assert_eq!(key(&mut s, &c, k), Action::Redraw);
+            }
+            match s {
+                Screen::Day(d) => (d.day, d.sel, d.jump),
+                _ => panic!("left the schedule"),
+            }
+        };
+        use Key::{Digit, No, Yes};
+        assert_eq!(after(&[]), (1, 0, Jump::First));
+        assert_eq!(after(&[Digit(1)]), (1, 0, Jump::Second(1)));
+        assert_eq!(after(&[Digit(1), Digit(3)]), (1, 5, Jump::Off));
+        assert_eq!(after(&[Digit(9)]), (1, 1, Jump::Off));
+        assert_eq!(after(&[Digit(0), Yes]), (1, 7, Jump::Off));
+        assert_eq!(after(&[Digit(2), Digit(7)]), (1, 0, Jump::Second(2)));
+        assert_eq!(after(&[Digit(2), Digit(3)]), (1, 7, Jump::Off));
+        assert_eq!(after(&[Digit(1), No]), (1, 0, Jump::Off));
+        assert_eq!(after(&[Yes]), (0, 1, Jump::Off));
+    }
+
+    #[test]
+    fn results_start_at_the_next_event_and_open_it() {
+        let m = model();
+        let c = cx_at(&m, at(29, 14, 10));
+        let mut s = Screen::Results(results(&c, "1", None));
+        assert_eq!(key(&mut s, &c, Key::Yes), Action::None);
+        assert!(!advance(&mut s, &c), "rooms and tracks first");
+        assert!(advance(&mut s, &c));
+        assert!(!advance(&mut s, &c));
+        assert_eq!(
+            s,
+            Screen::Results(ResultsState {
+                query: "1".into(),
+                list: vec![1, 10, 11],
+                sel: 1,
+                ..Default::default()
+            })
+        );
+        assert_eq!(key(&mut s, &c, Key::Digit(8)), Action::Redraw);
+        assert_eq!(key(&mut s, &c, Key::Digit(8)), Action::None);
+        assert_eq!(key(&mut s, &c, Key::Yes), Action::OpenDetail(11));
+        let unloaded = Model::default();
+        let selected = selected_key(&s, &c);
+        let mut loading = rebuild(&s, None, &cx(&unloaded));
+        assert!(!advance(&mut loading, &cx(&unloaded)));
+        assert_eq!(
+            loading,
+            Screen::Results(ResultsState {
+                query: "1".into(),
+                ..Default::default()
+            })
+        );
+        let mut again = rebuild(&loading, selected, &c);
+        assert_eq!(selected_key(&again, &c), selected);
+        assert!(!advance(&mut again, &c));
+        assert!(advance(&mut again, &c));
+        assert_eq!(again, s);
+        assert_eq!(refresh(&s, &c), s);
+    }
+
+    #[test]
+    fn a_long_search_runs_in_steps_until_it_is_left() {
+        let mut m = model();
+        let mut s = m.schedule().unwrap().clone();
+        let e = s.events[11].clone();
+        s.events.resize(2 * SEARCH_STEP_EVENTS + 1, e);
+        m.set_schedule(s);
+        let c = cx(&m);
+        let mut s = Screen::Results(results(&c, "11", None));
+        assert!(!advance(&mut s, &c));
+        assert_eq!(empty_kind(&s, &c), Some(EmptyKind::Searching));
+        let mut left = s.clone();
+        assert_eq!(key(&mut left, &c, Key::No), Action::Redraw);
+        assert!(!advance(&mut left, &c));
+        assert!(!advance(&mut s, &c));
+        assert!(!advance(&mut s, &c));
+        assert!(advance(&mut s, &c));
+        assert_eq!(empty_kind(&s, &c), None);
+    }
+
+    #[test]
+    fn a_rebuilt_list_keeps_its_event_and_a_reopened_one_starts_at_now() {
+        let mut m = model();
+        let c = cx_at(&m, at(29, 10, 0));
+        let s = Screen::Day(DayState {
+            sel: 6,
+            ..day_state(&c, 1)
+        });
+        let selected = selected_key(&s, &c);
+        assert_eq!(selected, Some(110));
+        let mut swapped = m.schedule().unwrap().clone();
+        swapped.events.remove(5);
+        m.set_schedule(swapped);
+        let c = cx_at(&m, at(29, 10, 0));
+        assert_eq!(sel(&rebuild(&s, selected, &c)), 5);
+        assert_eq!(sel(&rebuild(&s, Some(1), &c)), 1);
+        let opened_while_loading = Screen::Day(schedule_open(&cx(&Model::default())));
+        assert_eq!(
+            reopen(&opened_while_loading, &c),
+            Screen::Day(schedule_open(&c))
+        );
+        assert_eq!(
+            reopen(&Screen::MyDay(MyDayState { day: 0 }), &c),
+            Screen::MyDay(MyDayState {
+                day: my_plan_day(&c)
+            })
+        );
     }
 
     #[test]
@@ -979,6 +1303,7 @@ mod tests {
                     Screen::Start(StartState { sel: 2 }),
                     Screen::Day(day_state(&c, 0)),
                     Screen::MyDay(Default::default()),
+                    Screen::Results(results(&c, "1", None)),
                     Screen::Info(Default::default()),
                     detail(0),
                     Screen::Empty(EmptyKind::NoData),
@@ -1013,13 +1338,14 @@ mod tests {
         let m = model();
         let c = cx(&m);
         let start = Screen::Start(StartState { sel: 1 });
-        assert_eq!(rebuild(&start, &c), start);
+        assert_eq!(rebuild(&start, None, &c), start);
         let stale = DayState {
             day: 7,
             list: vec![99],
             sel: 5,
+            ..Default::default()
         };
-        match rebuild(&Screen::Day(stale.clone()), &c) {
+        match rebuild(&Screen::Day(stale.clone()), None, &c) {
             Screen::Day(d) => {
                 assert_eq!(d.day, 1);
                 assert_eq!(d.list.len(), 8);
@@ -1028,21 +1354,29 @@ mod tests {
             _ => panic!(),
         }
         assert_eq!(
-            rebuild(&Screen::MyDay(MyDayState { day: 9 }), &c),
+            rebuild(&Screen::MyDay(MyDayState { day: 9 }), None, &c),
             Screen::MyDay(MyDayState { day: 1 })
         );
         let empty = Model::default();
         assert_eq!(
-            rebuild(&Screen::Day(stale), &cx(&empty)),
+            rebuild(&Screen::Day(stale), None, &cx(&empty)),
             Screen::Day(DayState::default())
         );
         let im = info_model("a");
         assert_eq!(
-            rebuild(&Screen::Info(InfoState { post: 9, scroll: 4 }), &cx(&im)),
+            rebuild(
+                &Screen::Info(InfoState { post: 9, scroll: 4 }),
+                None,
+                &cx(&im)
+            ),
             Screen::Info(InfoState { post: 2, scroll: 0 })
         );
         assert_eq!(
-            rebuild(&Screen::Info(InfoState { post: 1, scroll: 4 }), &cx(&empty)),
+            rebuild(
+                &Screen::Info(InfoState { post: 1, scroll: 4 }),
+                None,
+                &cx(&empty)
+            ),
             Screen::Info(InfoState::default())
         );
     }
@@ -1057,9 +1391,9 @@ mod tests {
         match rebuild(
             &Screen::Day(DayState {
                 day: 1,
-                list: vec![],
-                sel: 0,
+                ..Default::default()
             }),
+            None,
             &cx(&m),
         ) {
             Screen::Day(d) => assert_eq!(d.list.len(), 7),

@@ -2,9 +2,10 @@
 //! \brief Schedule queries: days, stages, timeline window, My day, conflicts.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::consts::{DAY_CUTOFF_H, STAGE_MIN_EVENTS};
-use crate::core::civil::{to_local, SECS_PER_HOUR};
+use crate::core::civil::{local_to_utc, to_local, SECS_PER_DAY, SECS_PER_HOUR};
 use crate::mine::alarms::AlarmBook;
 use crate::mine::favs::FavSet;
 use crate::schedule::model::{Schedule, F_HUB_FAV, F_OFFICIAL, F_PERSONAL};
@@ -30,28 +31,55 @@ pub fn day_of(start: i64, offset_s: i32) -> Day {
     }
 }
 
+/// \brief UTC times that belong to a congress day.
+fn day_span(day: &Day, offset_s: i32) -> Range<i64> {
+    let start = local_to_utc(
+        day.year,
+        day.month,
+        day.day,
+        DAY_CUTOFF_H as u8,
+        0,
+        offset_s,
+    );
+    start..start + SECS_PER_DAY
+}
+
+/// \brief UTC time of the full local hour `hour` of a congress day; hours before the day cutoff are after midnight.
+pub fn hour_of_day(day: &Day, hour: u8, offset_s: i32) -> i64 {
+    let hours =
+        (i64::from(hour) - i64::from(DAY_CUTOFF_H)).rem_euclid(SECS_PER_DAY / SECS_PER_HOUR);
+    day_span(day, offset_s).start + hours * SECS_PER_HOUR
+}
+
+/// \brief Positions of the events of a congress day; events are in start order.
+fn day_range(s: &Schedule, day: &Day, offset_s: i32) -> Range<usize> {
+    let span = day_span(day, offset_s);
+    let first = s.events.partition_point(|e| e.start < span.start);
+    first..s.events.partition_point(|e| e.start < span.end)
+}
+
 fn is_official(s: &Schedule, i: usize) -> bool {
     s.events[i].flags & F_OFFICIAL != 0
 }
 
 /// \brief Days with official, personal or hub favorite events, or all event days when there are no official ones.
 pub fn days(s: &Schedule, offset_s: i32) -> Vec<Day> {
-    let collect = |official: bool| {
-        let mut v: Vec<Day> = (0..s.events.len())
-            .filter(|&i| {
-                !official || is_official(s, i) || s.events[i].flags & (F_PERSONAL | F_HUB_FAV) != 0
-            })
-            .map(|i| day_of(s.events[i].start, offset_s))
-            .collect();
-        v.sort_unstable();
-        v.dedup();
-        v
-    };
-    if (0..s.events.len()).any(|i| is_official(s, i)) {
-        collect(true)
+    let flags = if (0..s.events.len()).any(|i| is_official(s, i)) {
+        F_OFFICIAL | F_PERSONAL | F_HUB_FAV
     } else {
-        collect(false)
+        0
+    };
+    let mut v: Vec<Day> = Vec::new();
+    let mut from = 0;
+    while let Some(e) = s.events[from..]
+        .iter()
+        .find(|e| flags == 0 || e.flags & flags != 0)
+    {
+        let day = day_of(e.start, offset_s);
+        from = day_range(s, &day, offset_s).end;
+        v.push(day);
     }
+    v
 }
 
 /// \brief Rooms with at least `STAGE_MIN_EVENTS` official events, in case-insensitive name order.
@@ -78,9 +106,8 @@ pub fn window(s: &Schedule, day: &Day, offset_s: i32) -> Option<(i64, i64)> {
 pub fn window_with(s: &Schedule, stage: &[u8], day: &Day, offset_s: i32) -> Option<(i64, i64)> {
     let mut lo = i64::MAX;
     let mut hi = i64::MIN;
-    for e in &s.events {
-        if e.flags & F_OFFICIAL != 0 && stage.contains(&e.room) && day_of(e.start, offset_s) == *day
-        {
+    for e in &s.events[day_range(s, day, offset_s)] {
+        if e.flags & F_OFFICIAL != 0 && stage.contains(&e.room) {
             lo = lo.min(e.start);
             hi = hi.max(e.end);
         }
@@ -101,10 +128,8 @@ pub fn window_with(s: &Schedule, stage: &[u8], day: &Day, offset_s: i32) -> Opti
 
 /// \brief Event indices of a congress day in schedule order.
 pub fn day_events(s: &Schedule, day: &Day, official_only: bool, offset_s: i32) -> Vec<usize> {
-    (0..s.events.len())
-        .filter(|&i| {
-            (!official_only || is_official(s, i)) && day_of(s.events[i].start, offset_s) == *day
-        })
+    day_range(s, day, offset_s)
+        .filter(|&i| !official_only || is_official(s, i))
         .collect()
 }
 
@@ -262,6 +287,14 @@ mod tests {
                 day: 29
             }
         );
+    }
+
+    #[test]
+    fn hours_of_a_day_run_past_midnight() {
+        assert_eq!(hour_of_day(&d28(), 6, OFF), local(2026, 12, 28, 6, 0));
+        assert_eq!(hour_of_day(&d28(), 23, OFF), local(2026, 12, 28, 23, 0));
+        assert_eq!(hour_of_day(&d28(), 0, OFF), local(2026, 12, 29, 0, 0));
+        assert_eq!(hour_of_day(&d28(), 5, OFF), local(2026, 12, 29, 5, 0));
     }
 
     #[test]

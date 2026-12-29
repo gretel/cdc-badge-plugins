@@ -73,6 +73,12 @@ impl<'a> Reader<'a> {
 
 /// \brief `s` with every control character replaced by a space; `\n` stays when `newlines` is set.
 pub fn printable(s: &str, newlines: bool) -> String {
+    /// Lead byte of the control characters U+0080 to U+009F, among others.
+    const C1_LEAD: u8 = 0xC2;
+    let plain = |b: u8| (b >= b' ' && b != 0x7F && b != C1_LEAD) || (newlines && b == b'\n');
+    if s.bytes().all(plain) {
+        return String::from(s);
+    }
     s.chars()
         .map(|c| {
             if c.is_control() && !(newlines && c == '\n') {

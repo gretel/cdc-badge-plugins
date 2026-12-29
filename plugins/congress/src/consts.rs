@@ -95,14 +95,18 @@ pub const INFO_MAX_BYTES: usize = 8 * 1024;
 pub const SETTING_MAX_BYTES: usize = 256;
 /// Longest text the URL and coordinate inputs accept; fits a setting read with its NUL.
 pub const TEXT_INPUT_MAX_CHARS: u16 = (SETTING_MAX_BYTES - 1) as u16;
+/// Events a running search looks at in one tick.
+pub const SEARCH_STEP_EVENTS: usize = 100;
+/// Longest search text.
+pub const SEARCH_MAX: u16 = 40;
 /// Digits of `TRAVEL_MAX_MIN`.
 pub const TRAVEL_INPUT_DIGITS: u16 = 3;
 pub const TOAST_MS: u16 = 2000;
 pub const JSON_BODY_MAX: usize = 64 * 1024;
 pub const FORECAST_SPAN_S: i64 = FORECAST_HOURS as i64 * 3600;
 pub const STREAM_CHUNK: usize = 1024;
-/// Response body bytes one sync step parses.
-pub const STEP_BYTES: usize = 4 * STREAM_CHUNK;
+/// Time after which a sync step ends; the rest of the 50 ms plugin tick is left to the other tasks.
+pub const STEP_MS: u64 = 40;
 /// Received kilobytes between two redraws of the sync progress.
 pub const PROGRESS_REDRAW_KB: usize = 64;
 pub const AUTO_WIFI_TIMEOUT_MS: u32 = 5_000;

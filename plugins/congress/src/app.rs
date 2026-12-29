@@ -16,7 +16,7 @@ use crate::i18n::{fill, fmt_day_time, Tr};
 use crate::model::Model;
 use crate::schedule::model::F_HUB_FAV;
 use crate::sync::{SyncError, SyncPlan, SyncReport};
-use crate::views::{self, Cx, DetailState, HelpTopic, Key, Screen};
+use crate::views::{DetailState, HelpTopic, Key};
 
 /// MIME type of the favorite exchange message.
 pub const MIME: &str = "application/x-cdc-congress-favs";
@@ -41,6 +41,8 @@ pub mod key {
     pub const SHARE_NICK_TITLE: &str = "share_nick_title";
     pub const SHARE_FAILED: &str = "share_failed";
     pub const NO_SCHEDULE: &str = "empty_no_data";
+    pub const SYNCING: &str = "empty_syncing";
+    pub const SEARCH_TITLE: &str = "search_title";
     pub const FRIENDS_EMPTY: &str = "friends_empty";
     pub const FRIEND_REMOVE: &str = "friend_remove";
     pub const FRIENDS_FROM: &str = "friends_from";
@@ -60,6 +62,8 @@ pub mod key {
         SHARE_NICK_TITLE,
         SHARE_FAILED,
         NO_SCHEDULE,
+        SYNCING,
+        SEARCH_TITLE,
         FRIENDS_EMPTY,
         FRIEND_REMOVE,
         FRIENDS_FROM,
@@ -69,11 +73,12 @@ pub mod key {
 }
 
 /// \brief Help topics in the order of the help menu.
-pub const HELP_TOPICS: [HelpTopic; 5] = [
+pub const HELP_TOPICS: [HelpTopic; 6] = [
     HelpTopic::Start,
     HelpTopic::MyDay,
     HelpTopic::Day,
     HelpTopic::Detail,
+    HelpTopic::Results,
     HelpTopic::Info,
 ];
 
@@ -167,13 +172,11 @@ pub fn detail_key(detail: Option<&DetailState>, m: &Model) -> Option<u64> {
     m.schedule()?.events.get(detail?.event).map(|e| e.key)
 }
 
-/// \brief Screen states after the data changed: the top screen clamped, the detail reopened on the event with
-/// `detail_key`, or closed when that event is gone.
-pub fn rebuild(top: &Screen, detail_key: Option<u64>, cx: &Cx) -> (Screen, Option<DetailState>) {
-    let detail = detail_key
-        .and_then(|k| cx.data.schedule()?.events.iter().position(|e| e.key == k))
-        .map(|event| DetailState { event, scroll: 0 });
-    (views::rebuild(top, cx), detail)
+/// \brief Detail screen of the event with key `detail_key`, `None` when that event is gone.
+pub fn reopen_detail(detail_key: Option<u64>, m: &Model) -> Option<DetailState> {
+    let k = detail_key?;
+    let event = m.schedule()?.events.iter().position(|e| e.key == k)?;
+    Some(DetailState { event, scroll: 0 })
 }
 
 /// \brief Entry of the main menu; the item id is the position in `ALL`.
@@ -510,7 +513,7 @@ mod host {
     use crate::consts::{
         AUTO_WIFI_TIMEOUT_MS, DEFAULT_SRC_PUB, DEFAULT_TRAVEL_MIN, NICK_MAX, NVS_ALARMS,
         NVS_AUTO_FAIL_AT, NVS_FAVS, NVS_FILTER, NVS_NICK, NVS_SRC_PUB, NVS_TRAVEL, NVS_YEAR,
-        PROGRESS_REDRAW_KB, RMEM_EXTRA, RMEM_HUBFAV, TOAST_MS, TRAVEL_INPUT_DIGITS,
+        PROGRESS_REDRAW_KB, RMEM_EXTRA, RMEM_HUBFAV, SEARCH_MAX, TOAST_MS, TRAVEL_INPUT_DIGITS,
         WIFI_TIMEOUT_MS,
     };
     use crate::core::bytes::truncate_utf8;
@@ -524,7 +527,7 @@ mod host {
     use crate::net;
     use crate::prefs::{self, erase, read_blob, rmem_text, setting};
     use crate::sync;
-    use crate::views::Action;
+    use crate::views::{self, Action, Cx, Screen};
     use alloc::boxed::Box;
     use alloc::format;
     use alloc::rc::Rc;
@@ -554,6 +557,7 @@ mod host {
     const ACT_SETTING_INPUT: u32 = 13;
     const ACT_HIDE: u32 = 14;
     const ACT_SHOW: u32 = 15;
+    const ACT_SEARCH: u32 = 16;
     /// `user_data` of a confirmed dialog or input.
     const CONFIRMED: u32 = 1;
     /// Canvas widgets are not used.
@@ -647,6 +651,8 @@ mod host {
         /// Alarms moved and removed by the last schedule update.
         sync_alarms: Option<(u16, u16)>,
         job: Option<SyncJob>,
+        /// Keys changed the screen; the next tick draws it, once for all keys delivered before it.
+        redraw: bool,
         /// Alt text of the screen drawn last.
         alt: Option<String>,
         /// Alt text last committed for the canvas.
@@ -660,6 +666,9 @@ mod host {
         manual: bool,
         /// Key of the event the detail showed when the sync started.
         detail_key: Option<u64>,
+        /// Schedule view that was open when a schedule sync started, with the key of its selected event; dropped when
+        /// the user leaves that view.
+        place: Option<(Screen, Option<u64>)>,
         /// Response body bytes received so far.
         received: Rc<Cell<usize>>,
     }
@@ -679,6 +688,7 @@ mod host {
                 pending: Pending::None,
                 sync_alarms: None,
                 job: None,
+                redraw: false,
                 alt: None,
                 described: describe::Committed::new(),
             };
@@ -736,6 +746,7 @@ mod host {
 
         /// \brief Record the shown screen on the canvas and commit it.
         fn draw(&mut self, full: bool) {
+            self.redraw = false;
             log::if_err(TAG, canvas::clear());
             let mut p = CanvasPainter::default();
             self.alt = views::render(&self.current(), &self.cx(), &mut p);
@@ -745,6 +756,18 @@ mod host {
             log::if_err(TAG, canvas::commit(full));
             self.ticker.reset(time::unix_time(), time::is_time_set());
             self.describe();
+        }
+
+        /// \brief Draw a changed screen, else run the next part of a search: its first screen is shown before.
+        fn step_screen(&mut self) {
+            if !self.redraw {
+                let mut top = core::mem::replace(&mut self.top, Screen::Start(Default::default()));
+                self.redraw = views::advance(&mut top, &self.cx());
+                self.top = top;
+            }
+            if self.redraw {
+                self.draw(false);
+            }
         }
 
         /// \brief Give the canvas the alt text of the screen drawn last while it is the top view; a view on top
@@ -792,12 +815,17 @@ mod host {
                 return;
             }
             let detail_key = detail_key(self.detail.as_ref(), &self.model);
+            let on_schedule = matches!(
+                self.top,
+                Screen::Day(_) | Screen::MyDay(_) | Screen::Results(_)
+            );
+            let place = (plan.schedule && on_schedule)
+                .then(|| (self.top.clone(), views::selected_key(&self.top, &self.cx())));
             if plan.schedule {
                 self.model.clear_schedule();
                 self.model.bucket = None;
-                let (top, detail) = rebuild(&self.top, None, &self.cx());
-                self.top = top;
-                self.detail = detail;
+                self.top = views::rebuild(&self.top, None, &self.cx());
+                self.detail = None;
             }
             let received = Rc::new(Cell::new(0));
             self.job = Some(SyncJob {
@@ -810,6 +838,7 @@ mod host {
                 plan,
                 manual,
                 detail_key,
+                place,
                 received,
             });
             self.model.status.syncing = true;
@@ -893,9 +922,14 @@ mod host {
                 m.info_at = m.info.as_ref().map(|i| i.fetched_at);
             }
             if plan.schedule || s.info_updated {
-                let (top, detail) = rebuild(&self.top, job.detail_key, &self.cx());
+                let cx = self.cx();
+                let top = match &job.place {
+                    Some((top, selected)) => views::rebuild(top, *selected, &cx),
+                    None if plan.schedule => views::reopen(&self.top, &cx),
+                    None => views::refresh(&self.top, &cx),
+                };
                 self.top = top;
-                self.detail = detail;
+                self.detail = reopen_detail(job.detail_key, &self.model);
                 if let Some(i) = self.detail.as_ref().map(|d| d.event) {
                     self.load_bucket(i);
                 }
@@ -911,7 +945,8 @@ mod host {
             }
         }
 
-        /// \brief Handle a canvas key; returns whether the plugin is to be left.
+        /// \brief Handle a canvas key; returns whether the plugin is to be left. A changed screen is drawn by the next
+        ///        tick, which the host runs after all queued keys.
         fn on_key(&mut self, code: u32) -> bool {
             let Some(k) = key_of(code) else {
                 return false;
@@ -921,6 +956,9 @@ mod host {
             match screen {
                 Screen::Detail(d) => self.detail = Some(d),
                 s => self.top = s,
+            }
+            if let (Screen::Start(_), Some(job)) = (&self.top, self.job.as_mut()) {
+                job.place = None;
             }
             match action {
                 Action::None => return false,
@@ -947,14 +985,49 @@ mod host {
                     self.manual_sync();
                     return false;
                 }
+                Action::Search => {
+                    self.open_search();
+                    return false;
+                }
                 Action::Help(t) => {
                     let (title, body) = views::help(&SdkTr, t);
                     log::if_err(TAG, ui::push_info(title, body));
                     return false;
                 }
             }
-            self.draw(false);
+            self.redraw = true;
             false
+        }
+
+        fn open_search(&self) {
+            if self.model.schedule().is_none() {
+                let reason = if self.job.is_some() {
+                    key::SYNCING
+                } else {
+                    key::NO_SCHEDULE
+                };
+                toast(&tr(reason));
+                return;
+            }
+            log::if_err(
+                TAG,
+                ui::push_t9_input(&tr(key::SEARCH_TITLE), None, SEARCH_MAX, ACT_SEARCH),
+            );
+        }
+
+        /// \brief Search the entered text and show the results in place of the open screen.
+        fn on_search(&mut self) {
+            let text = input_text(usize::from(SEARCH_MAX));
+            let text = text.trim();
+            if text.is_empty() {
+                return;
+            }
+            self.top = Screen::Results(views::results(&self.cx(), text, None));
+            self.detail = None;
+            if let Some(job) = self.job.as_mut() {
+                job.place = None;
+            }
+            self.redraw = true;
         }
 
         fn toggle_fav(&mut self, key: u64) {
@@ -1153,7 +1226,7 @@ mod host {
             if let Err(e) = nvs::set_u32(NVS_FILTER, u32::from(self.model.official_only)) {
                 warn(NVS_FILTER, e);
             }
-            self.top = views::rebuild(&self.top, &self.cx());
+            self.top = views::refresh(&self.top, &self.cx());
             self.draw(false);
         }
 
@@ -1361,6 +1434,7 @@ mod host {
                 }
                 ACT_ALARM => self.on_alarm_choice(data),
                 ACT_ALARM_CUSTOM if confirmed => self.on_custom_travel(),
+                ACT_SEARCH if confirmed => self.on_search(),
                 ACT_NICK if confirmed => self.on_nick(),
                 ACT_FRIENDS => self.on_friend(data),
                 ACT_FRIEND_REMOVE if confirmed => self.remove_friend(),
@@ -1453,11 +1527,12 @@ mod host {
         0
     }
 
-    /// \brief Run the next step of a running sync; redraw when the clock shows another minute while the canvas is
-    ///        on screen.
+    /// \brief Run the next step of a running sync and of a search; redraw after keys, and when the clock shows another
+    ///        minute while the canvas is on screen.
     #[no_mangle]
     pub extern "C" fn plugin_on_tick(_uptime_ms: u64) -> i32 {
         with_app(App::step_sync);
+        with_app(App::step_screen);
         if SHOWN.get() {
             with_app(|a| {
                 if a.ticker.due(time::unix_time(), time::is_time_set()) {
@@ -1513,14 +1588,14 @@ mod tests {
     use crate::core::civil::local_to_utc;
     use crate::friends::book::FriendBook;
     use crate::friends::payload::{encode, FavPayload};
-    use crate::i18n::{MapTr, Tr};
+    use crate::i18n::Tr;
     use crate::mine::alarms::AlarmError;
     use crate::model::Model;
     use crate::schedule::ical::IcalEvent;
     use crate::schedule::model::{ScheduleBuilder, F_HUB_FAV};
     use crate::sync::{SyncError, SyncPlan, SyncReport};
     use crate::views::fixture::ManifestTr;
-    use crate::views::{Cx, DayState, DetailState, Key, Screen, StartState};
+    use crate::views::{DetailState, Key};
     use alloc::string::{String, ToString};
     use alloc::vec;
     use alloc::vec::Vec;
@@ -1557,18 +1632,6 @@ mod tests {
         let mut m = Model::default();
         m.set_schedule(b.finish(1).0);
         m
-    }
-
-    static TR: MapTr = MapTr(&[]);
-
-    fn cx(m: &Model) -> Cx<'_> {
-        Cx {
-            data: m,
-            now: None,
-            offset_s: OFF,
-            battery: None,
-            tr: &TR,
-        }
     }
 
     #[test]
@@ -1701,11 +1764,8 @@ mod tests {
         let key = detail_key(Some(&detail), &old);
         assert!(key.is_some());
         let new = model(&["x", "c"]);
-        let top = Screen::Start(StartState { sel: 2 });
-        let (t, d) = rebuild(&top, key, &cx(&new));
-        assert_eq!(t, top);
         assert_eq!(
-            d,
+            reopen_detail(key, &new),
             Some(DetailState {
                 event: new
                     .schedule()
@@ -1718,17 +1778,7 @@ mod tests {
             })
         );
         let gone = model(&["x"]);
-        let day = Screen::Day(DayState {
-            day: 3,
-            list: vec![7],
-            sel: 2,
-        });
-        let (t, d) = rebuild(&day, key, &cx(&gone));
-        assert_eq!(d, None);
-        match t {
-            Screen::Day(st) => assert_eq!((st.day, st.list.len(), st.sel), (0, 1, 0)),
-            _ => panic!(),
-        }
+        assert_eq!(reopen_detail(key, &gone), None);
         assert_eq!(detail_key(None, &old), None);
         let far = DetailState {
             event: 99,

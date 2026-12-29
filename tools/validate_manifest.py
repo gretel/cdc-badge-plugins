@@ -98,6 +98,16 @@ UUID128_PATTERN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[
 FEATURE_NAME_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,31}")
 FEATURE_MAX_PER_PLUGIN = 4
 
+# UartTriggerSpec and GpioTriggerSpec of TriggerCore.h.
+UART_TRIGGER_BAUD_MIN = 9600
+UART_TRIGGER_BAUD_MAX = 115200
+UART_TRIGGER_HEADS_MAX = 4
+GPIO_TRIGGER_EDGES = {"rising", "falling"}
+GPIO_TRIGGER_PULLS = {"up", "down", "none"}
+GPIO_TRIGGER_DEBOUNCE_MAX_MS = 1000
+GROVE_PINS = {2, 3}
+SAO_PINS = {15, 16}
+
 BOOL_CAPABILITIES = {
     "wifi", "ble", "http", "socket", "ui_exclusive", "display_lowlevel", "sao",
     "grove", "pixel_strip", "uart", "spi", "background", "usb_cdc", "prevent_sleep", "autoload",
@@ -106,7 +116,8 @@ BOOL_CAPABILITIES = {
 STRING_LIST_CAPABILITIES = {"rmem", "ecc", "ble_service_uuids", "message_types", "provides"}
 INT_LIST_CAPABILITIES = {"gpio_pins", "pwm_pins", "adc_pins", "i2c_bus"}
 KNOWN_CAPABILITIES = (
-    BOOL_CAPABILITIES | STRING_LIST_CAPABILITIES | INT_LIST_CAPABILITIES | {"nvs_namespace"}
+    BOOL_CAPABILITIES | STRING_LIST_CAPABILITIES | INT_LIST_CAPABILITIES
+    | {"nvs_namespace", "uart_trigger", "gpio_trigger"}
 )
 
 
@@ -194,6 +205,48 @@ def check_icon(manifest) -> None:
         raise ManifestError("icon_bitmap must be exactly 64 hex digits")
 
 
+def granted_pins(caps) -> set:
+    granted = {pin for field in PIN_FIELDS for pin in caps.get(field, [])}
+    granted |= GROVE_PINS if caps.get("grove") else set()
+    granted |= SAO_PINS if caps.get("sao") else set()
+    return granted
+
+
+def check_gpio_trigger(caps) -> None:
+    trigger = caps["gpio_trigger"]
+    required = {"pin", "edge", "pull"}
+    if not is_object(trigger) or not required <= set(trigger) <= required | {"debounce_ms"}:
+        raise ManifestError("gpio_trigger must be an object with 'pin', 'edge', 'pull' and optionally 'debounce_ms'")
+    pin = trigger["pin"]
+    if not is_int(pin) or pin not in ALLOWED_PINS:
+        raise ManifestError(f"gpio_trigger: GPIO {pin} is not on the plugin pin whitelist {sorted(ALLOWED_PINS)}")
+    if pin not in granted_pins(caps):
+        raise ManifestError(f"gpio_trigger: GPIO {pin} is not granted: needs 'grove', 'sao' or an entry in gpio_pins")
+    if "uart_trigger" in caps and caps["uart_trigger"]["rx"] == pin:
+        raise ManifestError(f"gpio_trigger: GPIO {pin} is the rx pin of uart_trigger")
+    if trigger["edge"] not in GPIO_TRIGGER_EDGES or trigger["pull"] not in GPIO_TRIGGER_PULLS:
+        raise ManifestError(f"gpio_trigger edge must be one of {sorted(GPIO_TRIGGER_EDGES)}, "
+                            f"pull one of {sorted(GPIO_TRIGGER_PULLS)}")
+    debounce = trigger.get("debounce_ms", 0)
+    if not is_int(debounce) or not 0 <= debounce <= GPIO_TRIGGER_DEBOUNCE_MAX_MS:
+        raise ManifestError(f"gpio_trigger debounce_ms must be 0-{GPIO_TRIGGER_DEBOUNCE_MAX_MS}")
+
+
+def check_uart_trigger(caps) -> None:
+    trigger = caps["uart_trigger"]
+    if not is_object(trigger) or set(trigger) != {"rx", "baud", "heads"}:
+        raise ManifestError("uart_trigger must be an object with 'rx', 'baud' and 'heads'")
+    if not caps.get("uart") or not is_int(trigger["rx"]) or trigger["rx"] not in granted_pins(caps):
+        raise ManifestError("uart_trigger needs 'uart' and its rx pin granted")
+    if not is_int(trigger["baud"]) or not UART_TRIGGER_BAUD_MIN <= trigger["baud"] <= UART_TRIGGER_BAUD_MAX:
+        raise ManifestError(f"uart_trigger baud must be {UART_TRIGGER_BAUD_MIN}-{UART_TRIGGER_BAUD_MAX}")
+    heads = trigger["heads"]
+    if not isinstance(heads, list) or not 1 <= len(heads) <= UART_TRIGGER_HEADS_MAX or not all(
+        is_int(head) and 0 <= head <= UINT8_MAX for head in heads
+    ):
+        raise ManifestError(f"uart_trigger heads must be 1-{UART_TRIGGER_HEADS_MAX} integers 0-{UINT8_MAX}")
+
+
 def check_capabilities(manifest_id: str, caps) -> None:
     if not is_object(caps):
         raise ManifestError("capabilities must be an object")
@@ -230,6 +283,11 @@ def check_capabilities(manifest_id: str, caps) -> None:
             caps.get("grove") or caps.get("sao") or any(caps.get(f) for f in PIN_FIELDS)
         ):
             raise ManifestError(f"{name} needs a granted pin: 'grove', 'sao' or a pin list")
+
+    if "uart_trigger" in caps:
+        check_uart_trigger(caps)
+    if "gpio_trigger" in caps:
+        check_gpio_trigger(caps)
 
     ns = caps.get("nvs_namespace", "")
     if not isinstance(ns, str):

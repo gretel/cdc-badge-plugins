@@ -79,6 +79,10 @@ function describePermissions(manifest) {
         if (value.length) lines.push(`${list[0]}: ${value.join(", ")}`);
       } else if (name === "nvs_namespace" && isString(value)) {
         if (value) lines.push(`Settings storage namespace: ${value}`);
+      } else if (name === "uart_trigger" && isObject(value) && isUint8(value.rx)) {
+        lines.push(`Start by itself when a device on GPIO ${value.rx} sends data, for example a scanned code`);
+      } else if (name === "gpio_trigger" && isObject(value) && isUint8(value.pin)) {
+        lines.push(`Start by itself when GPIO ${value.pin} changes, for example by a button or sensor`);
       } else {
         lines.push(rawEntry(name, value));
       }

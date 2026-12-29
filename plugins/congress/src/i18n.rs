@@ -20,9 +20,14 @@ pub fn fmt_hhmm(t: &LocalDateTime) -> String {
     alloc::format!("{:02}:{:02}", t.hour, t.minute)
 }
 
+/// \brief Localized short weekday name.
+pub fn fmt_weekday(tr: &dyn Tr, t: &LocalDateTime) -> String {
+    tr.tr(&alloc::format!("{}{}", KEY_WEEKDAY_PREFIX, t.weekday))
+}
+
 /// \brief Localized short day label from `wd_N` and the `fmt_day` pattern.
 pub fn fmt_day(tr: &dyn Tr, t: &LocalDateTime) -> String {
-    let wd = tr.tr(&alloc::format!("{}{}", KEY_WEEKDAY_PREFIX, t.weekday));
+    let wd = fmt_weekday(tr, t);
     fill(
         &tr.tr(KEY_DAY_FORMAT),
         &[

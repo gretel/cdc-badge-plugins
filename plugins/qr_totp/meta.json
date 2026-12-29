@@ -1,32 +1,26 @@
 {
   "id": "qr_totp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "skalinko",
   "icon_bitmap": "00007E7E42424A4242427E7E00000000000000007E7E42424A4242427E7E0000",
-  "host_api_level_min": "0.9",
-  "linear_memory_kb": 192,
+  "host_api_level_min": "0.9.4",
+  "linear_memory_kb": 320,
   "i18n": {
     "default_language": "en",
     "meta": {
       "name": {
-        "en": "QR TOTP import"
+        "en": "QR reader"
       },
       "description": {
-        "en": "Adds TOTP accounts to the 2FA store from otpauth:// QR codes read by a GM60 scanner on the Grove pins (GV0/GV1)."
+        "en": "Reads QR codes with a GM60 or GM6x scanner on the Grove port: keeps the last 50, shows them as text or as a QR code, saves contacts and adds otpauth:// codes to the 2FA store."
       }
     },
     "strings": {
-      "ready": {
-        "en": "Scan a TOTP QR code"
-      },
-      "rx": {
-        "en": "Bytes received"
+      "not_set_up": {
+        "en": "Scanner takes no settings"
       },
       "no_uart": {
         "en": "Scanner port busy or missing"
-      },
-      "not_otp": {
-        "en": "Not an otpauth QR code"
       },
       "migration": {
         "en": "Export QR not supported"
@@ -40,14 +34,23 @@
       "too_long": {
         "en": "Scan too long"
       },
-      "confirm": {
-        "en": "Confirm on the badge"
+      "incomplete": {
+        "en": "Scan incomplete, scan again"
+      },
+      "encoding": {
+        "en": "Character set error (umlauts?)"
+      },
+      "not_stored": {
+        "en": "Scan not stored"
+      },
+      "load_failed": {
+        "en": "The stored scans cannot be read."
       },
       "busy": {
-        "en": "Busy, scan again"
+        "en": "Busy, try again"
       },
       "cooldown": {
-        "en": "Wait 10 s, then scan again"
+        "en": "Wait 10 s, then try again"
       },
       "added": {
         "en": "Account added"
@@ -61,15 +64,308 @@
       "pin_blocked": {
         "en": "PIN blocked"
       },
-      "encoding": {
-        "en": "Character set error (umlauts?)"
+      "wiped": {
+        "en": "2FA code expired, scan again"
+      },
+      "otp_for": {
+        "en": "2FA code for {account}"
+      },
+      "k_url": {
+        "en": "URL"
+      },
+      "k_wifi": {
+        "en": "WiFi"
+      },
+      "k_contact": {
+        "en": "Contact"
+      },
+      "k_geo": {
+        "en": "Place"
+      },
+      "k_phone": {
+        "en": "Phone"
+      },
+      "k_mail": {
+        "en": "Mail"
+      },
+      "k_sms": {
+        "en": "SMS"
+      },
+      "k_event": {
+        "en": "Event"
+      },
+      "k_text": {
+        "en": "Text"
+      },
+      "f_network": {
+        "en": "Network"
+      },
+      "f_security": {
+        "en": "Security"
+      },
+      "f_password": {
+        "en": "Password"
+      },
+      "password_gone": {
+        "en": "not stored, scan again"
+      },
+      "f_name": {
+        "en": "Name"
+      },
+      "f_org": {
+        "en": "Organisation"
+      },
+      "f_tel": {
+        "en": "Phone"
+      },
+      "f_mail": {
+        "en": "Mail"
+      },
+      "f_url": {
+        "en": "URL"
+      },
+      "f_title": {
+        "en": "Title"
+      },
+      "f_chat": {
+        "en": "Chat"
+      },
+      "f_address": {
+        "en": "Address"
+      },
+      "f_note": {
+        "en": "Note"
+      },
+      "m_show": {
+        "en": "Show text"
+      },
+      "m_qr": {
+        "en": "Show as QR code"
+      },
+      "m_add_otp": {
+        "en": "Add to 2FA"
+      },
+      "m_contact": {
+        "en": "Save contact"
+      },
+      "m_delete": {
+        "en": "Delete"
+      },
+      "m_delete_all": {
+        "en": "Delete all"
+      },
+      "qr_alt": {
+        "en": "QR code"
+      },
+      "qr_too_long": {
+        "en": "Too long for a QR code on the badge"
+      },
+      "ask_delete_all": {
+        "en": "Delete all scans?"
+      },
+      "ask_contact": {
+        "en": "Save {name} to the received contacts?"
+      },
+      "left_out": {
+        "en": "Left out"
+      },
+      "contact_saved": {
+        "en": "Contact saved"
+      },
+      "contact_exists": {
+        "en": "Contact exists already"
+      },
+      "contacts_full": {
+        "en": "Contact store is full"
+      },
+      "contact_refused": {
+        "en": "Contact not accepted"
+      },
+      "settings": {
+        "en": "Scanner settings"
+      },
+      "s_ring": {
+        "en": "LED ring"
+      },
+      "s_success": {
+        "en": "Light on success"
+      },
+      "s_light": {
+        "en": "Reading light"
+      },
+      "s_closed": {
+        "en": "Plugin closed"
+      },
+      "v_on": {
+        "en": "on"
+      },
+      "v_off": {
+        "en": "off"
+      },
+      "v_rainbow": {
+        "en": "Rainbow"
+      },
+      "v_red": {
+        "en": "red"
+      },
+      "v_green": {
+        "en": "green"
+      },
+      "v_blue": {
+        "en": "blue"
+      },
+      "v_white": {
+        "en": "white"
+      },
+      "v_reading": {
+        "en": "while reading"
+      },
+      "v_always": {
+        "en": "always"
+      },
+      "v_ready": {
+        "en": "ready to scan"
+      },
+      "v_scanner_off": {
+        "en": "scanner off"
+      },
+      "ready_hint": {
+        "en": "Ready to scan costs battery. A scan can wake the badge only this way, and only with a firmware that supports it. Automatic sleep does not apply, because it is unknown whether a sleeping scanner still reads."
+      },
+      "s_color": {
+        "en": "Colour"
+      },
+      "s_speed": {
+        "en": "Speed"
+      },
+      "v_hal": {
+        "en": "HAL 9000"
+      },
+      "v_breathing": {
+        "en": "Breathing"
+      },
+      "v_yellow": {
+        "en": "yellow-green"
+      },
+      "v_cyan": {
+        "en": "cyan"
+      },
+      "v_magenta": {
+        "en": "magenta"
+      },
+      "s_effect": {
+        "en": "Effect"
+      },
+      "s_brightness": {
+        "en": "Brightness"
+      },
+      "v_fixed": {
+        "en": "Fixed colour"
+      },
+      "v_dark": {
+        "en": "Light off"
+      },
+      "dark_hint": {
+        "en": "All lights are off, the scanner still reads. Codes on paper are harder to read in the dark."
+      },
+      "rest": {
+        "en": "Pause scanner"
+      },
+      "wake": {
+        "en": "Wake scanner"
+      },
+      "v_leave": {
+        "en": "leave as it is"
+      },
+      "s_sleep": {
+        "en": "Automatic sleep"
+      },
+      "v_3s": {
+        "en": "after 3 s"
+      },
+      "v_30s": {
+        "en": "after 30 s"
+      },
+      "v_2min": {
+        "en": "after 2 min"
+      },
+      "v_5min": {
+        "en": "after 5 min"
+      },
+      "sleep_hint": {
+        "en": "The scanner sleeps when it is idle, and its ring goes dark. It is unknown whether it still reads then; pausing and waking it or opening the plugin again wakes it."
+      },
+      "s_pause": {
+        "en": "Ring while paused"
+      },
+      "v_light_only": {
+        "en": "light only"
+      },
+      "light_hint": {
+        "en": "The ring stays on, but the scanner keeps reading and saves no power. Codes are thrown away; the light on success still reacts to them. Automatic sleep does not apply."
+      },
+      "s_blink": {
+        "en": "Screen blinks on scan"
+      },
+      "st_ready": {
+        "en": "ready"
+      },
+      "st_paused": {
+        "en": "paused"
+      },
+      "st_connecting": {
+        "en": "connecting"
+      },
+      "st_silent": {
+        "en": "no scanner"
+      },
+      "st_receive": {
+        "en": "receive only"
+      },
+      "st_closed": {
+        "en": "port busy"
+      },
+      "empty": {
+        "en": "No codes yet. Hold one in front of the scanner."
+      },
+      "wiring": {
+        "en": "Scanner does not answer. Check the wiring."
+      },
+      "list_keys": {
+        "en": "[Y] Open  [3] Menu"
+      },
+      "otp_added": {
+        "en": "2FA code added: {account}"
+      },
+      "otp_expired": {
+        "en": "2FA code expired, scan again: {account}"
+      },
+      "k_otp": {
+        "en": "2FA code"
+      },
+      "f_issuer": {
+        "en": "Issuer"
+      },
+      "f_account": {
+        "en": "Account"
+      },
+      "f_digits": {
+        "en": "Digits"
+      },
+      "f_period": {
+        "en": "Period"
+      },
+      "f_algorithm": {
+        "en": "Algorithm"
       }
     }
   },
   "capabilities": {
     "grove": true,
     "uart": true,
+    "uart_trigger": { "rx": 3, "baud": 9600, "heads": [3, 4] },
     "key_access": true,
+    "vcard": true,
     "ui_exclusive": false
   },
   "prerequisites": {}

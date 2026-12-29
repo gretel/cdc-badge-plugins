@@ -232,6 +232,7 @@ fn every_screen_names_itself_in_the_title_row() {
         let name = match screen {
             "start" => tr.tr("title_start").replace("{label}", "40C3"),
             "day" => tr.tr("name_schedule"),
+            "results" => en().tr("name_search"),
             "myday" => tr.tr("name_my_plan"),
             "info" => tr.tr("name_info"),
             "detail" => tr.tr("name_talk"),

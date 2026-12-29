@@ -17,6 +17,8 @@ fn keys(k: EmptyKind) -> (&'static str, &'static str) {
         EmptyKind::Syncing => ("empty_syncing", "hint_syncing"),
         EmptyKind::NothingMine => ("empty_nothing_mine", "hint_nothing_mine"),
         EmptyKind::NothingDay => ("empty_nothing_day", "hint_nothing_day"),
+        EmptyKind::Searching => ("empty_searching", "hint_searching"),
+        EmptyKind::NothingFound => ("empty_nothing_found", "hint_nothing_found"),
         EmptyKind::NoInfo => ("empty_no_info", "hint_sync"),
     }
 }
