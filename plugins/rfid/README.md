@@ -16,9 +16,8 @@ port first, then on the expansion bus.
 | VCC | VCC | 3V3 |
 | GND | GND | GND |
 
-An M5Stack unit plugs into the Grove port with its own cable. I2C on the Grove
-port needs a firmware with `HOST_I2C_BUS_GROVE`; older firmware finds the
-reader on the expansion bus only.
+An M5Stack unit plugs into the Grove port with its own cable. The plugin needs
+firmware 0.9.6.
 
 ## Reading
 

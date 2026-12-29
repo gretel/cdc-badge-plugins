@@ -107,11 +107,11 @@ class GpioTriggerTest(unittest.TestCase):
 
 class ApiLevelTest(unittest.TestCase):
     def test_levels_the_host_provides(self):
-        for level in ("0.9", "0.9.0", "0.9.3", "0.9.4", "0.8.7"):
+        for level in ("0.9", "0.9.0", "0.9.3", "0.9.6", "0.8.7"):
             vm.check_api_level(level)
 
     def test_newer_or_malformed_levels(self):
-        for level in ("0.9.5", "0.10", "1.0", "0.9.", "0.9.3.1", ".9", "0", "0.9.x", "0.9.65536", ""):
+        for level in ("0.9.7", "0.10", "1.0", "0.9.", "0.9.3.1", ".9", "0", "0.9.x", "0.9.65536", ""):
             with self.assertRaises(vm.ManifestError, msg=level):
                 vm.check_api_level(level)
 
