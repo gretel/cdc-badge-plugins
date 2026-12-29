@@ -1,6 +1,6 @@
 {
   "id": "qr_totp",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "author": "skalinko",
   "icon_bitmap": "00007E7E42424A4242427E7E00000000000000007E7E42424A4242427E7E0000",
   "host_api_level_min": "0.9.4",

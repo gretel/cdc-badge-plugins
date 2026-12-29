@@ -397,7 +397,6 @@ impl Settings {
         match duty {
             Duty::Scanning => {
                 ops.push(bits(scanner::REG_ENCODING, scanner::ENCODING_UTF8, true));
-                ops.push(Op::Write(scanner::REG_TYPES, scanner::ALL_TYPES.to_vec()));
                 ops.push(Op::Write(
                     scanner::REG_PREFIX,
                     vec![scanner::PREFIX_ONE_BYTE, code::MARK],
@@ -412,6 +411,13 @@ impl Settings {
         ops.push(Op::Write(scanner::REG_LIGHT_LEVEL, level));
         ops.push(Op::Write(scanner::REG_RING, ring));
         ops.push(Op::Write(scanner::REG_MODE, vec![self.mode(duty)]));
+        if duty == Duty::Scanning {
+            // Last, so that the scanner reads even if it does not take them.
+            for (i, types) in scanner::ALL_TYPES.chunks(scanner::WRITE_MAX).enumerate() {
+                let first = scanner::REG_TYPES + (i * scanner::WRITE_MAX) as u16;
+                ops.push(Op::Write(first, types.to_vec()));
+            }
+        }
         ops
     }
 
@@ -646,6 +652,27 @@ mod tests {
                 Op::Write(0x00, vec![0x81]),
             ]
         );
+    }
+
+    #[test]
+    fn code_types_follow_the_mode_in_short_commands() {
+        let ops = Settings::DEFAULT.commands(Duty::Scanning);
+        let mode = ops
+            .iter()
+            .position(|op| matches!(op, Op::Write(scanner::REG_MODE, _)))
+            .unwrap();
+        let mut types: Vec<u8> = Vec::new();
+        for op in &ops[mode + 1..] {
+            let Op::Write(register, values) = op else {
+                panic!("{:?}", op);
+            };
+            assert_eq!(usize::from(*register - scanner::REG_TYPES), types.len());
+            types.extend(values);
+        }
+        assert_eq!(types, scanner::ALL_TYPES);
+        for op in &ops {
+            assert!(!matches!(op, Op::Write(_, v) if v.len() > scanner::WRITE_MAX));
+        }
     }
 
     #[test]

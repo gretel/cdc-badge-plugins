@@ -35,6 +35,9 @@ pub const REG_PREFIX: u16 = 0x0062;
 pub const PREFIX_ONE_BYTE: u8 = 0x10;
 /// First of the registers that choose the code types.
 pub const REG_TYPES: u16 = 0x002E;
+/// Most registers set by one command: a resting scanner with firmware V1.08
+/// does not answer a command with 17 or more.
+pub const WRITE_MAX: usize = 8;
 /// All types on, from EAN-13 to Data Matrix: 1 reads a type, the pairs up to 255
 /// are its shortest and longest length. Interleaved 2 of 5 needs a shortest one,
 /// because a part of such a code also reads as a code. Off are the add-ons of EAN and UPC and
