@@ -4,28 +4,24 @@
 
 use crate::classic::{self, Block, KEYS};
 use crate::details::{self, hex, Facts};
+use crate::field::Field;
 use crate::history::{self, History};
 use crate::image::{self, hex_line, user_writes, Page};
 use crate::ndef::{self, Capability, Content, Record};
 use crate::rc522::{self, Card, KeyKind, Reader, PAGE_LEN, READ_LEN};
-use crate::tag::{manufacturer, Access, Answers, Family, Kind};
+use crate::tag::{manufacturer, Access, Kind};
+use crate::tagio::{self, reselect};
 use crate::text::{date_time, literal, pages};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use cdc_badge_plugin::i18n::{fill, tr_key, tr_meta};
-use cdc_badge_plugin::{fs, i2c, log, plugin_main, time, ui, vcard, Error, PluginCell, Result};
+use cdc_badge_plugin::{fs, log, plugin_main, time, ui, vcard, Error, PluginCell, Result};
 
 plugin_main!();
 
 const TAG: &str = "rfid";
 
-/// Buses that may carry the reader: Grove port and expansion bus.
-const BUSES: [u8; 2] = [i2c::GROVE, i2c::EXPANSION];
-const FIND_MS: u64 = 2000;
-const POLL_MS: u64 = 400;
-/// Polls without an answer until a tag counts as taken away.
-const GONE_POLLS: u8 = 2;
 /// Work per tick; a step that began in time runs to its end.
 const TICK_BUDGET_MS: u64 = 60;
 
@@ -131,15 +127,8 @@ enum Job {
 
 struct State {
     entered: bool,
-    reader: Option<Reader>,
-    /// Another plugin holds the port.
-    held: bool,
+    field: Field,
     job: Job,
-    next_poll_ms: u64,
-    /// The tag in the field was handled, and the polls it missed since.
-    present: bool,
-    missed: u8,
-    several: bool,
     payload: Option<Payload>,
     history: History,
     /// The tag at the front of the history once one was read.
@@ -157,13 +146,8 @@ impl State {
     const fn new() -> Self {
         Self {
             entered: false,
-            reader: None,
-            held: false,
+            field: Field::new(),
             job: Job::Poll,
-            next_poll_ms: 0,
-            present: false,
-            missed: 0,
-            several: false,
             payload: None,
             history: History::new(),
             last: None,
@@ -257,23 +241,13 @@ impl Tag {
 
     /// Technical details, cut into rows of a list.
     fn detail_lines(&self) -> Vec<String> {
-        const COLUMNS: usize = 42;
         let mut lines = details::identity(self.kind, &self.uid, &self.facts);
         lines.extend(match &self.memory {
             Memory::None => Vec::new(),
             Memory::Pages(pages) => details::type2(self.kind, pages),
             Memory::Blocks(blocks) => details::sectors(self.kind, blocks),
         });
-        lines
-            .iter()
-            .flat_map(|line| {
-                let chars: Vec<char> = line.chars().collect();
-                chars
-                    .chunks(COLUMNS)
-                    .map(|part| part.iter().collect())
-                    .collect::<Vec<String>>()
-            })
-            .collect()
+        details::rows(&lines)
     }
 
     fn raw_lines(&self) -> Vec<String> {
@@ -380,11 +354,11 @@ fn record_text(record: &Record) -> String {
 
 fn reader_state(st: &State) -> &'static str {
     match st.job {
-        _ if st.reader.is_none() && st.held => "st_held",
-        _ if st.reader.is_none() => "st_none",
+        _ if st.field.reader.is_none() && st.field.held => "st_held",
+        _ if st.field.reader.is_none() => "st_none",
         Job::Pages(_) | Job::Blocks { .. } => "st_reading",
         Job::Write { .. } | Job::Ask { .. } => "st_writing",
-        Job::Poll if st.several => "st_several",
+        Job::Poll if st.field.several => "st_several",
         Job::Poll if st.payload.is_some() => "st_target",
         Job::Poll => "st_ready",
     }
@@ -697,7 +671,7 @@ fn arm(payload: Payload) -> Result<()> {
     {
         let mut st = STATE.borrow_mut();
         st.payload = Some(payload);
-        st.present = false;
+        st.field.set_handled(false);
         st.job = Job::Poll;
     }
     render_state();
@@ -827,78 +801,22 @@ fn on_write_answer(confirmed: bool) {
 
 // --- Reader -----------------------------------------------------------------
 
-fn find_reader(st: &mut State) {
-    let found = Reader::find(&BUSES);
-    st.held = matches!(found, Err(rc522::Error::Held));
-    st.reader = found.ok();
-}
-
 /// Finds out what the selected tag is and selects it again.
 fn identify(reader: &Reader, card: &Card) -> rc522::Result<Tag> {
-    const SAK_ISO_DEP: u8 = 0x20;
-    let mut facts = Facts {
-        atqa: Some(card.atqa),
-        sak: Some(card.sak),
-        ..Facts::default()
-    };
-    let mut authenticates = false;
-    let mut memory = Memory::None;
-    if card.sak & SAK_ISO_DEP != 0 {
-        facts.ats = reader.ats().unwrap_or_default();
+    let (kind, facts) = tagio::identify(reader, card)?;
+    let memory = if classic::block_count(kind).is_some() {
+        Memory::Blocks(Vec::new())
     } else if card.sak == 0 {
-        facts.version = reader.version().unwrap_or_default();
-        if facts.version.is_empty() {
-            reselect(reader, card)?;
-            authenticates = reader.has_challenge();
-        }
-        reselect(reader, card)?;
-        memory = Memory::Pages(Vec::new());
-    }
-    let known = |bytes: &[u8]| !bytes.is_empty();
-    let kind = Kind::of(&Answers {
-        sak: card.sak,
-        uid: &card.uid,
-        version: Some(&facts.version[..]).filter(|v| known(v)),
-        authenticates,
-        ats: Some(&facts.ats[..]).filter(|a| known(a)),
-    });
-    let counters = match kind.family() {
-        Some(Family::Ntag21x) => 2..3,
-        Some(Family::UltralightEv1) => 0..3,
-        _ => 0..0,
+        Memory::Pages(Vec::new())
+    } else {
+        Memory::None
     };
-    if !counters.is_empty() {
-        match reader.signature() {
-            Ok(signature) => facts.signature = signature,
-            // A refused command ends the session with the tag.
-            Err(_) => reselect(reader, card)?,
-        }
-    }
-    for number in counters {
-        match reader.counter(number) {
-            Ok(value) => facts.counters.push((number, value)),
-            Err(_) => reselect(reader, card)?,
-        }
-    }
-    if classic::block_count(kind).is_some() {
-        memory = Memory::Blocks(Vec::new());
-    }
     Ok(Tag {
         kind,
         uid: card.uid.clone(),
         facts,
         memory,
     })
-}
-
-/// Selects `card` again; another tag counts as none.
-fn reselect(reader: &Reader, card: &Card) -> rc522::Result<()> {
-    reader.field(false)?;
-    reader.field(true)?;
-    match reader.select()? {
-        found if found.uid == card.uid => Ok(()),
-        _ => Err(rc522::Error::Silent),
-    }
 }
 
 /// Opens the sector of `block` with one of the documented keys. `false` when
@@ -922,13 +840,12 @@ fn step(now: u64) -> bool {
     let (reader, job, payload) = {
         let mut st = STATE.borrow_mut();
         if matches!(st.job, Job::Ask { .. })
-            || (matches!(st.job, Job::Poll) && now < st.next_poll_ms)
+            || (matches!(st.job, Job::Poll) && !st.field.is_due(now))
         {
             return false;
         }
-        let Some(reader) = st.reader else {
-            st.next_poll_ms = now + FIND_MS;
-            find_reader(&mut st);
+        let Some(reader) = st.field.reader else {
+            st.field.find(now);
             return false;
         };
         let job = core::mem::replace(&mut st.job, Job::Poll);
@@ -943,7 +860,7 @@ fn step(now: u64) -> bool {
     };
     let next = next.unwrap_or_else(|e| {
         if matches!(e, rc522::Error::Bus | rc522::Error::Held) {
-            STATE.borrow_mut().reader = None;
+            STATE.borrow_mut().field.reader = None;
         } else {
             toast(failure(e), ui::UI_ICON_ERROR);
         }
@@ -951,41 +868,20 @@ fn step(now: u64) -> bool {
     });
     let idle = matches!(next, Job::Poll | Job::Ask { .. });
     if idle && reader.field(false).is_err() {
-        STATE.borrow_mut().reader = None;
+        STATE.borrow_mut().field.reader = None;
     }
     STATE.borrow_mut().job = next;
     !idle
 }
 
 fn poll(reader: &Reader, payload: Option<&Payload>, now: u64) -> rc522::Result<Job> {
-    reader.field(true)?;
-    let found = reader.select();
-    let card = {
-        let mut st = STATE.borrow_mut();
-        st.next_poll_ms = now + POLL_MS;
-        st.several = matches!(found, Err(rc522::Error::Collision));
-        match found {
-            Err(e @ (rc522::Error::Bus | rc522::Error::Held)) => return Err(e),
-            Err(rc522::Error::Silent) => {
-                st.missed = st.missed.saturating_add(1);
-                st.present &= st.missed < GONE_POLLS;
-                return Ok(Job::Poll);
-            }
-            // A tag at the edge of the field; the next poll tries again.
-            Err(_) => return Ok(Job::Poll),
-            Ok(card) => {
-                st.missed = 0;
-                if st.present {
-                    return Ok(Job::Poll);
-                }
-                card
-            }
-        }
+    let Some(card) = STATE.borrow_mut().field.poll(reader, now)? else {
+        return Ok(Job::Poll);
     };
     let Ok(tag) = identify(reader, &card) else {
         return Ok(Job::Poll);
     };
-    STATE.borrow_mut().present = true;
+    STATE.borrow_mut().field.set_handled(true);
     if let Some(payload) = payload {
         return Ok(ask(reader, card, &tag, payload));
     }
@@ -1106,16 +1002,7 @@ fn write_next(reader: &Reader, card: Card, plan: Plan, next: usize) -> rc522::Re
     let mut done = next;
     match &plan {
         Plan::Pages(writes) => {
-            if next == 0 {
-                reselect(reader, &card)?;
-            }
-            if let Some(write) = writes.get(next) {
-                reader.write_page(write.page, write.data)?;
-                if !reader.read(write.page)?.starts_with(&write.data) {
-                    return Err(rc522::Error::Refused);
-                }
-                done += 1;
-            }
+            done += usize::from(tagio::write_page(reader, &card, writes, next)?);
         }
         Plan::Blocks(writes) => {
             if let Some((first, _)) = writes.get(next) {
@@ -1147,7 +1034,7 @@ fn write_next(reader: &Reader, card: Card, plan: Plan, next: usize) -> rc522::Re
 
 fn close() {
     let mut st = STATE.borrow_mut();
-    if let Some(reader) = st.reader.take() {
+    if let Some(reader) = st.field.reader.take() {
         let _ = reader.field(false);
     }
     *st = State::new();
@@ -1175,7 +1062,7 @@ pub extern "C" fn plugin_on_enter() -> i32 {
         let mut st = STATE.borrow_mut();
         st.history = history;
         st.entered = true;
-        find_reader(&mut st);
+        st.field.find(time::uptime_ms());
     }
     render();
     0

@@ -11,12 +11,16 @@ extern crate alloc;
 mod app;
 pub mod classic;
 pub mod details;
+#[cfg(target_arch = "wasm32")]
+mod field;
 pub mod history;
 pub mod image;
 pub mod ndef;
 #[cfg(target_arch = "wasm32")]
 mod rc522;
 pub mod tag;
+#[cfg(target_arch = "wasm32")]
+mod tagio;
 #[cfg(target_arch = "wasm32")]
 #[allow(dead_code)]
 #[path = "../../qr_totp/src/text.rs"]

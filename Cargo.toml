@@ -27,6 +27,7 @@ members = [
     "plugins/qr_totp",
     "plugins/wallet",
     "plugins/rfid",
+    "plugins/creatures",
 ]
 exclude = [
     "sdk/plugin_template_rust",

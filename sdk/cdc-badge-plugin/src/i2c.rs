@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 
 /// \brief Expansion bus: SAO ports and pin header.
 pub const EXPANSION: u8 = ffi::HOST_I2C_BUS_EXPANSION as u8;
-/// \brief Grove port, host API level 0.9.6. Older firmware returns `Err(Error::InvalidArg)`.
+/// \brief Grove port, host API level 0.9.5. Older firmware returns `Err(Error::InvalidArg)`.
 pub const GROVE: u8 = ffi::HOST_I2C_BUS_GROVE as u8;
 
 /// \brief Write a buffer to an I2C device.

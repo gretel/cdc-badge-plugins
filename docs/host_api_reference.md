@@ -10,7 +10,7 @@ parameters and return semantics.
 
 The current level constants and packed value live in
 [`sdk/host_api.h`](../sdk/host_api.h) (`HOST_API_LEVEL_MAJOR/MINOR/PATCH/STR`,
-currently 0.9.6). A plugin declares the minimum it needs in `meta.json` as
+currently 0.9.5). A plugin declares the minimum it needs in `meta.json` as
 `MAJOR.MINOR` or `MAJOR.MINOR.PATCH` (a missing patch is 0):
 
 ```json
@@ -19,7 +19,7 @@ currently 0.9.6). A plugin declares the minimum it needs in `meta.json` as
 
 The host loads the plugin only if `plugin_major == host_major` and
 `(plugin_minor, plugin_patch) <= (host_minor, host_patch)`, minor first; the
-refusal names the full level, e.g. "needs host API 0.9.7". The module's exports
+refusal names the full level, e.g. "needs host API 0.9.6". The module's exports
 `plugin_required_api_major`, `_minor` and the optional `_patch` (0 without it)
 are checked the same way and must return the level of `meta.json`; the SDK's
 `plugin_main!` and the C template take it from there. A plugin

@@ -1,0 +1,391 @@
+{
+  "id": "creatures",
+  "version": "0.1.0",
+  "author": "krim",
+  "icon_bitmap": "00000C301E781E781E786C36F00FF3CF67E60FF01FF81FF81FF80E7000000000",
+  "host_api_level_min": "0.9.5",
+  "linear_memory_kb": 320,
+  "i18n": {
+    "default_language": "en",
+    "meta": {
+      "name": {
+        "en": "Creatures"
+      },
+      "description": {
+        "en": "Journal for creature cards, read with an RC522 reader: pictures, traits, date of each find, favourites, search, an overview of the collection and copies on blank tags. Battles and trades with another badge come on top."
+      }
+    },
+    "strings": {
+      "st_loading": {
+        "en": "Opening the journal"
+      },
+      "st_none": {
+        "en": "no reader"
+      },
+      "st_held": {
+        "en": "port in use"
+      },
+      "st_ready": {
+        "en": "hold a card to it"
+      },
+      "st_reading": {
+        "en": "reading, hold still"
+      },
+      "st_several": {
+        "en": "more than one tag"
+      },
+      "wiring": {
+        "en": "No reader found. Connect an RC522 reader\nwith I2C to the Grove or SAO port,\nthen hold a creature card to it."
+      },
+      "port_used": {
+        "en": "Another plugin uses the Grove port,\nfor example Grove LED.\nSwitch it off there."
+      },
+      "empty": {
+        "en": "Your journal is still empty.\nHold a creature card to the reader."
+      },
+      "list_keys": {
+        "en": "[Y] Open  [3] Menu  [2/8] [4/6] Move  [N] Exit"
+      },
+      "tag_gone": {
+        "en": "Card taken away too early, try again"
+      },
+      "read_failed": {
+        "en": "Reading failed, try again"
+      },
+      "no_creature": {
+        "en": "Not a creature card"
+      },
+      "broken_card": {
+        "en": "The card is damaged"
+      },
+      "journal_full": {
+        "en": "The journal is full"
+      },
+      "not_saved": {
+        "en": "Not saved"
+      },
+      "sort_newest": {
+        "en": "Sort: newest"
+      },
+      "sort_name": {
+        "en": "Sort: name"
+      },
+      "sort_level": {
+        "en": "Sort: level"
+      },
+      "sort_kind": {
+        "en": "Sort: type"
+      },
+      "level": {
+        "en": "L"
+      },
+      "level_max": {
+        "en": "highest"
+      },
+      "strike": {
+        "en": "strike"
+      },
+      "block": {
+        "en": "block"
+      },
+      "charge": {
+        "en": "charge"
+      },
+      "hp": {
+        "en": "HP"
+      },
+      "counts": {
+        "en": "won {won}  lost {lost}"
+      },
+      "in_team": {
+        "en": "team"
+      },
+      "not_signed": {
+        "en": "not signed"
+      },
+      "can_train": {
+        "en": "training point open"
+      },
+      "detail_keys": {
+        "en": "[Y] Menu  [5] Battle values  [4/6] Browse"
+      },
+      "m_picture": {
+        "en": "Picture"
+      },
+      "m_team_in": {
+        "en": "Put into the team"
+      },
+      "m_team_out": {
+        "en": "Take out of the team"
+      },
+      "m_train": {
+        "en": "Train"
+      },
+      "m_practice": {
+        "en": "Practice battle"
+      },
+      "m_battle": {
+        "en": "Battle another badge"
+      },
+      "m_trade": {
+        "en": "Trade with another badge"
+      },
+      "m_secret": {
+        "en": "Secret text"
+      },
+      "m_delete": {
+        "en": "Delete"
+      },
+      "team_full": {
+        "en": "The team is full"
+      },
+      "no_secret": {
+        "en": "This card has no secret text."
+      },
+      "ask_delete": {
+        "en": "Delete {name}?\nDate, scans and level are lost."
+      },
+      "train_points": {
+        "en": "Training, points: {n}"
+      },
+      "rock": {
+        "en": "Rock"
+      },
+      "paper": {
+        "en": "Paper"
+      },
+      "scissors": {
+        "en": "Scissors"
+      },
+      "last_round": {
+        "en": "You: {own}  Other: {other}"
+      },
+      "wait": {
+        "en": "wait {n}"
+      },
+      "ask_give_up": {
+        "en": "Give up?"
+      },
+      "battle_won": {
+        "en": "YOU WON"
+      },
+      "battle_lost": {
+        "en": "YOU LOST"
+      },
+      "back_keys": {
+        "en": "[Y] Continue"
+      },
+      "ble_off": {
+        "en": "Switch on Bluetooth first"
+      },
+      "ble_busy": {
+        "en": "Bluetooth is busy, try again"
+      },
+      "wants_battle": {
+        "en": "{name} wants a battle."
+      },
+      "wants_trade": {
+        "en": "{name} wants to trade."
+      },
+      "offer_choose": {
+        "en": "[4/6] Choose your creature"
+      },
+      "offer_keys": {
+        "en": "[Y] Accept  [N] Decline"
+      },
+      "waiting": {
+        "en": "Waiting for the other badge"
+      },
+      "wait_keys": {
+        "en": "[N] Give up"
+      },
+      "not_reachable": {
+        "en": "The other badge does not answer."
+      },
+      "lost_keys": {
+        "en": "[Y] Try again  [N] Give up"
+      },
+      "ask_trade": {
+        "en": "Trade your left creature for the right one?"
+      },
+      "trade_keys": {
+        "en": "[Y] Trade  [N] Cancel"
+      },
+      "traded": {
+        "en": "Trade complete"
+      },
+      "r_cancelled": {
+        "en": "Cancelled"
+      },
+      "r_version": {
+        "en": "The badges need the same plugin version"
+      },
+      "r_timeout": {
+        "en": "The other badge did not answer in time"
+      },
+      "r_desync": {
+        "en": "The badges disagree about the battle"
+      },
+      "r_cheat": {
+        "en": "The other badge broke the rules"
+      },
+      "r_same": {
+        "en": "Both creatures are the same"
+      },
+      "not_found": {
+        "en": "No creature with this name."
+      },
+      "known_since": {
+        "en": "known since"
+      },
+      "m_overview": {
+        "en": "My collection"
+      },
+      "m_search": {
+        "en": "Search by name"
+      },
+      "m_show_all": {
+        "en": "Show all again"
+      },
+      "sort_event": {
+        "en": "Sort: event"
+      },
+      "sort_favourites": {
+        "en": "Sort: favourites first"
+      },
+      "o_events": {
+        "en": "creatures from {n} events"
+      },
+      "o_signed": {
+        "en": "{n} signed"
+      },
+      "o_scans": {
+        "en": "{n} scans"
+      },
+      "o_first": {
+        "en": "First find {date}"
+      },
+      "o_latest": {
+        "en": "Latest find {date}"
+      },
+      "ids": {
+        "en": "event {event}  card {card}"
+      },
+      "first_scan": {
+        "en": "First scan {date}"
+      },
+      "no_date": {
+        "en": "without a date"
+      },
+      "scans": {
+        "en": "Scans {n}"
+      },
+      "favourite": {
+        "en": "favourite"
+      },
+      "values_keys": {
+        "en": "[Y] Battle and trade  [4/6] Browse  [N] Back"
+      },
+      "m_favourite_on": {
+        "en": "Mark as favourite"
+      },
+      "m_favourite_off": {
+        "en": "Remove from favourites"
+      },
+      "m_values": {
+        "en": "Battle values"
+      },
+      "m_fight": {
+        "en": "Battle and trade"
+      },
+      "kept": {
+        "en": "Not stored: you keep your creature"
+      },
+      "journal": {
+        "en": "Creatures"
+      },
+      "damaged": {
+        "en": "Creatures could not be read"
+      },
+      "incomplete": {
+        "en": "card incomplete"
+      },
+      "m_write": {
+        "en": "Write to a tag"
+      },
+      "m_card": {
+        "en": "Card details"
+      },
+      "no_original": {
+        "en": "Received by trade, no original card data."
+      },
+      "hold_target": {
+        "en": "Hold a blank NTAG216 to the\nreader. You are asked before\nit is overwritten."
+      },
+      "writing": {
+        "en": "Writing, takes a while.\nKeep the tag on the reader."
+      },
+      "ask_write": {
+        "en": "Overwrite this tag?\n{tag}\nKeep it on the reader."
+      },
+      "ask_write_original": {
+        "en": "This is the ORIGINAL card\nof this creature. Overwrite it?\n{tag}"
+      },
+      "written": {
+        "en": "Copy written and checked"
+      },
+      "write_failed": {
+        "en": "Writing failed, try again"
+      },
+      "too_small": {
+        "en": "Too small, an NTAG216 is needed"
+      },
+      "wrong_kind": {
+        "en": "Not an NTAG216"
+      },
+      "not_formatted": {
+        "en": "Tag is not made for NDEF"
+      },
+      "read_only": {
+        "en": "Tag is write-protected"
+      },
+      "number": {
+        "en": "No. {n}"
+      },
+      "back": {
+        "en": "[N] Back"
+      },
+      "new_find": {
+        "en": "NEW FIND"
+      },
+      "seen_again": {
+        "en": "SEEN AGAIN"
+      },
+      "of_collection": {
+        "en": "of your collection"
+      },
+      "level_up": {
+        "en": "level up!"
+      },
+      "o_event": {
+        "en": "creatures from {n} event"
+      },
+      "o_places": {
+        "en": "{n} of {all} places used"
+      }
+    }
+  },
+  "capabilities": {
+    "grove": true,
+    "i2c_bus": [
+      1
+    ],
+    "vfat": true,
+    "ble": true,
+    "message_types": [
+      "application/x-creatures-duel"
+    ],
+    "nvs_namespace": "plg_creatures"
+  },
+  "prerequisites": {}
+}

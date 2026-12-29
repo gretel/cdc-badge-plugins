@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "author": "krim",
   "icon_bitmap": "000000080004FE228212BA89AA49AA49AA49AA49BA898212FE22000400080000",
-  "host_api_level_min": "0.9.6",
+  "host_api_level_min": "0.9.5",
   "linear_memory_kb": 192,
   "i18n": {
     "default_language": "en",

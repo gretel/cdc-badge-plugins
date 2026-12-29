@@ -45,6 +45,21 @@ fn yes_no(flag: bool) -> &'static str {
     }
 }
 
+/// `lines` cut into rows of a list.
+pub fn rows(lines: &[String]) -> Vec<String> {
+    const COLUMNS: usize = 42;
+    lines
+        .iter()
+        .flat_map(|line| {
+            let chars: Vec<char> = line.chars().collect();
+            chars
+                .chunks(COLUMNS)
+                .map(|part| part.iter().collect())
+                .collect::<Vec<String>>()
+        })
+        .collect()
+}
+
 /// UID, protocol and chip.
 pub fn identity(kind: Kind, uid: &[u8], facts: &Facts) -> Vec<String> {
     let mut out = Vec::new();

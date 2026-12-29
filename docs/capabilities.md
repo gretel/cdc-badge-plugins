@@ -44,7 +44,7 @@ Examples:
 | `host_gpio_watch` | pin granted as for `host_gpio_*` |
 | `host_gpio_pwm_*` | pin granted as for `host_gpio_*` |
 | `host_adc_read(pin, ...)` | pin granted as for `host_gpio_*` |
-| `host_i2c_*` | bus 1 (expansion bus) in `i2c_bus`; `grove` for bus 2 (Grove port, host API level 0.9.6); bus 0 is reserved |
+| `host_i2c_*` | bus 1 (expansion bus) in `i2c_bus`; `grove` for bus 2 (Grove port, host API level 0.9.5); bus 0 is reserved |
 | `host_sao_eeprom_*` | `sao: true` (uses I2C1 0x50 transparently) |
 | `host_nvs_*` | always permitted, but isolated to the declared `nvs_namespace`; within the [storage limits](#storage-limits) |
 

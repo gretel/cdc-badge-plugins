@@ -17,7 +17,7 @@ port first, then on the expansion bus.
 | GND | GND | GND |
 
 An M5Stack unit plugs into the Grove port with its own cable. The plugin needs
-firmware 0.9.6.
+firmware with host API level 0.9.5.
 
 ## Reading
 
