@@ -1,16 +1,24 @@
 //! \file
-//! \brief I2C master access on the expansion bus.
+//! \brief I2C master access on the expansion bus and the Grove port.
 //!
 //! `bus = 0` is the internal bus (charger + IO expander) and is not
-//! accessible to plugins. `bus = 1` is the expansion bus shared with the
-//! SAO EEPROM.
+//! accessible to plugins. [`EXPANSION`] is the expansion bus shared with the
+//! SAO EEPROM and needs an entry in `capabilities.i2c_bus`. [`GROVE`] is the
+//! Grove port, SDA on GPIO 3 and SCL on GPIO 2, and needs the capability
+//! `grove`; its first call takes both pins until [`crate::gpio::release`] on
+//! both or the plugin's unload.
 
 use crate::{check, ffi, Result};
 use alloc::vec;
 use alloc::vec::Vec;
 
+/// \brief Expansion bus: SAO ports and pin header.
+pub const EXPANSION: u8 = ffi::HOST_I2C_BUS_EXPANSION as u8;
+/// \brief Grove port. Firmware without it returns `Err(Error::InvalidArg)`.
+pub const GROVE: u8 = ffi::HOST_I2C_BUS_GROVE as u8;
+
 /// \brief Write a buffer to an I2C device.
-/// \param bus  Bus index; must be exposed to the plugin via `capabilities.i2c_bus`.
+/// \param bus  [`EXPANSION`] or [`GROVE`].
 /// \param addr 7-bit device address.
 /// \param data Payload to send.
 /// \return `Ok(())` on success, `Err` on failure or NACK.

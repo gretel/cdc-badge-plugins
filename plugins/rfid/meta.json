@@ -1,0 +1,192 @@
+{
+  "id": "rfid",
+  "version": "0.1.0",
+  "author": "krim",
+  "icon_bitmap": "000000080004FE228212BA89AA49AA49AA49AA49BA898212FE22000400080000",
+  "host_api_level_min": "0.9.3",
+  "linear_memory_kb": 192,
+  "i18n": {
+    "default_language": "en",
+    "meta": {
+      "name": {
+        "en": "RFID reader"
+      },
+      "description": {
+        "en": "Reads RFID and NFC tags (ISO 14443 A) with an RC522 reader on the Grove or SAO port: shows kind, content and raw data, lists the last 30 tags, stores dumps, and writes contacts, links, texts and dumps to tags."
+      }
+    },
+    "strings": {
+      "st_none": {
+        "en": "no reader"
+      },
+      "st_ready": {
+        "en": "hold a tag to it"
+      },
+      "st_reading": {
+        "en": "reading, hold still"
+      },
+      "st_writing": {
+        "en": "writing, hold still"
+      },
+      "st_target": {
+        "en": "waits for a tag to write"
+      },
+      "st_several": {
+        "en": "more than one tag"
+      },
+      "st_failed": {
+        "en": "Reading failed, try again"
+      },
+      "wiring": {
+        "en": "No reader found. Connect an RC522 reader with I2C to the Grove or SAO port."
+      },
+      "empty": {
+        "en": "Hold a tag to the reader."
+      },
+      "list_keys": {
+        "en": "[Y] Open  [3] Menu"
+      },
+      "tag_read": {
+        "en": "Tag read"
+      },
+      "tag_gone": {
+        "en": "Tag taken away too early"
+      },
+      "m_show": {
+        "en": "Show content"
+      },
+      "m_raw": {
+        "en": "Raw data"
+      },
+      "m_save": {
+        "en": "Save"
+      },
+      "m_delete": {
+        "en": "Delete"
+      },
+      "m_contact": {
+        "en": "Save contact"
+      },
+      "m_restore": {
+        "en": "Clone to a tag"
+      },
+      "m_write_contact": {
+        "en": "Write my contact"
+      },
+      "m_write_link": {
+        "en": "Write a link"
+      },
+      "m_write_text": {
+        "en": "Write a text"
+      },
+      "m_write_empty": {
+        "en": "Empty a tag"
+      },
+      "m_cancel": {
+        "en": "Stop writing"
+      },
+      "hold_target": {
+        "en": "Hold the tag to write to the reader. You are asked before it is overwritten."
+      },
+      "ask_write": {
+        "en": "Overwrite this tag?\n{tag}\nKeep it on the reader."
+      },
+      "ask_delete": {
+        "en": "Delete {name}?"
+      },
+      "written": {
+        "en": "Written and checked"
+      },
+      "too_large": {
+        "en": "Too large for this tag"
+      },
+      "wrong_kind": {
+        "en": "Tag does not fit"
+      },
+      "read_only": {
+        "en": "Tag refuses, it may be locked"
+      },
+      "not_formatted": {
+        "en": "Tag is not made for NDEF"
+      },
+      "no_contact": {
+        "en": "You have no contact card yet"
+      },
+      "saved": {
+        "en": "Saved"
+      },
+      "not_saved": {
+        "en": "Not saved"
+      },
+      "name_taken": {
+        "en": "Name exists already"
+      },
+      "bad_file": {
+        "en": "File is damaged"
+      },
+      "contact_saved": {
+        "en": "Contact saved"
+      },
+      "contact_exists": {
+        "en": "Contact exists already"
+      },
+      "contacts_full": {
+        "en": "Contact store is full"
+      },
+      "contact_refused": {
+        "en": "Contact not accepted"
+      },
+      "no_memory": {
+        "en": "Only the kind and UID can be read."
+      },
+      "bytes_read": {
+        "en": "{n} bytes read"
+      },
+      "blocks_read": {
+        "en": "{n} of {all} blocks read"
+      },
+      "no_ndef": {
+        "en": "No NDEF content"
+      },
+      "bad_ndef": {
+        "en": "NDEF content is damaged"
+      },
+      "empty_ndef": {
+        "en": "Empty NDEF tag"
+      },
+      "locked": {
+        "en": "locked"
+      },
+      "r_link": {
+        "en": "Link"
+      },
+      "r_text": {
+        "en": "Text"
+      },
+      "r_contact": {
+        "en": "Contact"
+      },
+      "r_other": {
+        "en": "Record"
+      },
+      "m_details": {
+        "en": "Technical details"
+      },
+      "st_held": {
+        "en": "port in use"
+      },
+      "port_used": {
+        "en": "Another plugin uses the Grove port, for example Grove LED. Switch it off there."
+      }
+    }
+  },
+  "capabilities": {
+    "grove": true,
+    "i2c_bus": [
+      1
+    ],
+    "vfat": true,
+    "vcard": true
+  },
+  "prerequisites": {}
+}
