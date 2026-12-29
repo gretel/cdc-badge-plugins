@@ -6,7 +6,7 @@ use crate::code::Code;
 use crate::collect::{Collector, Event};
 use crate::contact::Contact;
 use crate::history::{Added, Body, Entry, History, OtpInfo, MAX_ENTRIES, RECORD_MAX};
-use crate::kind::{self, Kind, Wifi};
+use crate::kind::{self, stored_text, Kind, Wifi};
 use crate::repeat::RepeatGuard;
 use crate::scan::{self, wipe, wipe_string, Scan};
 use crate::scanner;
@@ -19,8 +19,8 @@ use alloc::vec::Vec;
 use cdc_badge_plugin::i18n::{fill, tr_core, tr_key, tr_meta};
 use cdc_badge_plugin::key_access::{self, Outcome, TotpAlgo, TotpEntry};
 use cdc_badge_plugin::{
-    canvas, describe, gpio, log, nvs, plugin_main, qr, time, uart, ui, vcard, Error, PluginCell,
-    Result,
+    canvas, describe, feature, gpio, log, nvs, plugin_main, qr, time, uart, ui, vcard, Error,
+    PluginCell, Result,
 };
 use core::ops::RangeInclusive;
 
@@ -38,6 +38,12 @@ const READ_MS: u32 = 20;
 /// Longest time closing waits for the scanner.
 const CLOSE_MAX_MS: u64 = 500;
 
+/// Feature of this plugin: sends the next code to `FEATURE_WALLET`.
+const FEATURE_SCAN: &str = "qr_scan";
+/// Feature of the wallet: stores a code, sent as its type, a line feed and its
+/// text.
+const FEATURE_WALLET: &str = "wallet_add";
+
 const ACTION_PICK: u32 = 1;
 const ACTION_LIST_MENU: u32 = 13;
 const ACTION_TOTP: u32 = 2;
@@ -51,6 +57,7 @@ const ACTION_SETTINGS_SHOWN: u32 = 9;
 const ACTION_CHOICE: u32 = 10;
 const ACTION_SPEED: u32 = 11;
 const ACTION_BRIGHTNESS: u32 = 12;
+const ACTION_SCAN_JOB: u32 = 14;
 /// The host reads it as "no action".
 const NO_ACTION: u32 = 0;
 
@@ -62,11 +69,12 @@ const ITEM_QR: u32 = 100;
 const ITEM_ADD_OTP: u32 = 101;
 const ITEM_SAVE_CONTACT: u32 = 102;
 const ITEM_DELETE: u32 = 103;
+const ITEM_WALLET: u32 = 107;
 /// Items of the menu of the list.
 const ITEM_REST: u32 = 104;
 const ITEM_SETTINGS: u32 = 105;
 const ITEM_DELETE_ALL: u32 = 106;
-/// The menu holds 8 items, up to 3 of them are no pages.
+/// The menu holds 8 items, up to 4 of them are no pages.
 const MAX_PAGES: usize = 4;
 
 /// Room for the names of all storage keys.
@@ -119,6 +127,8 @@ struct State {
     /// Setting whose list of values was opened last, until the settings page
     /// shows its new value.
     choosing: Option<Item>,
+    /// The next scan goes to the wallet.
+    for_wallet: bool,
     history: History,
     repeat: RepeatGuard,
     /// Scan whose menu or confirmation is open.
@@ -146,6 +156,7 @@ impl State {
             duty: Duty::Scanning,
             discarding: false,
             choosing: None,
+            for_wallet: false,
             history: History::new(),
             repeat: RepeatGuard::new(),
             selected: NO_SCAN,
@@ -372,12 +383,39 @@ fn intake_text(text: String, code: Code, at: i64) {
         return;
     }
     blink();
+    let to_wallet = stored_text(&text).is_some() && STATE.borrow().for_wallet;
     let added = STATE.borrow_mut().history.add_text(text, code, at);
     if let Err(e) = store(&added) {
         log::error(TAG, &format!("scan not stored: {:?}", e));
         toast("not_stored", ui::UI_ICON_ERROR);
     }
     render();
+    if to_wallet {
+        STATE.borrow_mut().for_wallet = false;
+        log::if_err(TAG, send_to_wallet(added.id));
+    }
+}
+
+/// Opens the wallet with scan `id`. Without the wallet the badge
+/// says so.
+fn send_to_wallet(id: u32) -> Result<()> {
+    let mut job = match STATE.borrow().history.get(id).map(|e| &e.body) {
+        Some(Body::Text { text, code, .. }) => format!("{}\n{}", code.pass_format(), text),
+        _ => return Ok(()),
+    };
+    let sent = feature::use_ext_feature(FEATURE_WALLET, job.as_bytes(), NO_ACTION);
+    wipe_string(&mut job);
+    sent
+}
+
+/// The wallet opened the plugin to scan a code.
+fn on_scan_job() -> Result<()> {
+    STATE.borrow_mut().for_wallet = true;
+    log::if_err(
+        TAG,
+        ui::push_message(tr_key("wallet_hint"), ui::UI_ICON_INFO, HINT_MS),
+    );
+    feature::report_result(feature::STATUS_DONE)
 }
 
 fn intake_otp(mut uri: String, at: i64) {
@@ -542,6 +580,9 @@ fn open_menu(id: u32) -> Result<()> {
         if let Body::Text { text, .. } = &entry.body {
             if !Wifi::parse(text).is_some_and(|w| w.lacks_password()) {
                 menu = menu.item(tr_key("m_qr"), ITEM_QR, ui::UI_ICON_NONE);
+                if stored_text(text).is_some() {
+                    menu = menu.item(tr_key("m_wallet"), ITEM_WALLET, ui::UI_ICON_NONE);
+                }
             }
             if Contact::parse(text).is_some() {
                 menu = menu.item(tr_key("m_contact"), ITEM_SAVE_CONTACT, ui::UI_ICON_NONE);
@@ -576,6 +617,7 @@ fn on_menu(item: u32) -> Result<()> {
     let id = STATE.borrow().selected;
     match item {
         ITEM_QR => show_qr(id),
+        ITEM_WALLET => send_to_wallet(id),
         ITEM_ADD_OTP => {
             request_otp(id);
             Ok(())
@@ -1065,6 +1107,10 @@ fn apply_settings(settings: Settings) -> Result<()> {
 
 #[no_mangle]
 pub extern "C" fn plugin_init() -> i32 {
+    log::if_err(
+        TAG,
+        feature::register_provider(FEATURE_SCAN, ACTION_SCAN_JOB),
+    );
     0
 }
 
@@ -1158,6 +1204,7 @@ pub extern "C" fn plugin_on_action(action_id: u32, _idx: u32, user_data: u32) ->
         ACTION_SAVE_CONTACT if confirmed => save_contact(),
         ACTION_DELETE_ALL if confirmed => log::if_err(TAG, delete_all()),
         ACTION_TOTP => otp_done(user_data),
+        ACTION_SCAN_JOB => log::if_err(TAG, on_scan_job()),
         ACTION_LIST_SHOWN => on_list_shown(),
         ACTION_LIST_HIDDEN => STATE.borrow_mut().list_visible = false,
         _ => {}

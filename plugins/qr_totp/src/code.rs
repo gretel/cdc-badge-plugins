@@ -43,6 +43,16 @@ impl Code {
             .unwrap_or(Code::Unknown)
     }
 
+    /// `format` of a pass that shows a scan of this type again. A pass knows no
+    /// Data Matrix, and of the barcodes only Code 128.
+    pub fn pass_format(self) -> &'static str {
+        match self {
+            Code::Unknown | Code::Qr | Code::DataMatrix => "PKBarcodeFormatQR",
+            Code::Pdf417 => "PKBarcodeFormatPDF417",
+            Code::Barcode => "PKBarcodeFormatCode128",
+        }
+    }
+
     /// Name of the type, `None` for a QR code, an unknown type and a barcode
     /// that is no article number.
     pub fn name(self, text: &str) -> Option<&'static str> {
@@ -93,6 +103,15 @@ mod tests {
         ] {
             assert_eq!(Code::split(scan), (code, data));
         }
+    }
+
+    #[test]
+    fn the_wallet_shows_the_type_a_reader_expects() {
+        assert_eq!(Code::Qr.pass_format(), "PKBarcodeFormatQR");
+        assert_eq!(Code::Unknown.pass_format(), "PKBarcodeFormatQR");
+        assert_eq!(Code::DataMatrix.pass_format(), "PKBarcodeFormatQR");
+        assert_eq!(Code::Pdf417.pass_format(), "PKBarcodeFormatPDF417");
+        assert_eq!(Code::Barcode.pass_format(), "PKBarcodeFormatCode128");
     }
 
     #[test]

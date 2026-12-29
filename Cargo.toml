@@ -25,6 +25,7 @@ members = [
     "plugins/ssh",
     "plugins/llm_chat",
     "plugins/qr_totp",
+    "plugins/wallet",
 ]
 exclude = [
     "sdk/plugin_template_rust",
@@ -41,3 +42,7 @@ strip = true
 # The schedule parser runs over megabytes; at "z" it takes a third more instructions.
 [profile.release.package.congress]
 opt-level = "s"
+
+# The encoder of the wallet runs while the user waits for a code.
+[profile.release.package.anyd]
+opt-level = 3

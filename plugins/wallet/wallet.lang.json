@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "translations": {
+    "de": {
+      "meta.name": "Wallet",
+      "meta.description": "Zeigt Ausweise und Tickets (.pkpass) und gescannte Codes als Karten mit ihrem QR-, Aztec-, PDF417- oder Code-128-Code.",
+      "no_code_short": "ohne Code",
+      "broken_short": "unlesbar",
+      "expired": "abgelaufen",
+      "home_keys": "[Y] Zeigen  [3] Menü",
+      "code_keys": "[Y] Details [3] Menü",
+      "loading": "Lese Pässe...",
+      "drawing": "Zeichne Code...",
+      "empty": "Wallet ist leer",
+      "empty_hint": "Code scannen oder .pkpass-Dateien per USB in den Ordner data/wallet kopieren",
+      "empty_keys": "[Y] Code scannen",
+      "m_scan": "Code scannen",
+      "m_details": "Details",
+      "m_rename": "Umbenennen",
+      "m_delete": "Löschen",
+      "m_delete_all": "Alle löschen",
+      "ask_delete": "{name} löschen?",
+      "ask_delete_all": "Alle {n} Pässe löschen?",
+      "deleted": "Gelöscht",
+      "delete_failed": "Nicht gelöscht",
+      "name_title": "Name",
+      "scan_name": "Code {n}",
+      "saved": "Im Wallet gespeichert",
+      "full": "Wallet ist voll",
+      "not_saved": "Nicht gespeichert",
+      "expires": "Gültig bis",
+      "content": "Code",
+      "file": "Datei",
+      "why_no_fit": "Das Badge kann diesen Code nicht zeichnen: Er ist zu groß für den Bildschirm oder enthält Zeichen, die sein Typ nicht erlaubt.",
+      "why_no_code": "Dieser Pass hat keinen Code, den das Badge zeigen kann.",
+      "why_broken": "Die Datei ist nicht als Pass lesbar.",
+      "why_large": "Die Datei ist größer als 1 MB.",
+      "why_name": "Datei umbenennen: nur Buchstaben A-Z, Ziffern, Punkt, Minus und Unterstrich, höchstens 64 Zeichen."
+    }
+  }
+}

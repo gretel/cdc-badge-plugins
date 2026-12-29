@@ -148,6 +148,12 @@
       "m_add_otp": {
         "en": "Add to 2FA"
       },
+      "m_wallet": {
+        "en": "Add to wallet"
+      },
+      "wallet_hint": {
+        "en": "Hold the code for the wallet in front of the scanner."
+      },
       "m_contact": {
         "en": "Save contact"
       },
@@ -369,6 +375,7 @@
     "uart_trigger": { "rx": 3, "baud": 9600, "heads": [3, 4] },
     "key_access": true,
     "vcard": true,
+    "provides": ["qr_scan"],
     "ui_exclusive": false
   },
   "prerequisites": {}

@@ -54,6 +54,8 @@ entry opens its menu:
   WiFi and contact codes show as named fields, everything else as scanned.
   Long codes have several pages.
 - **Show as QR code**: the content as a QR code, whatever type was scanned; up to QR version 20, which is 858 bytes of text.
+- **Add to wallet**: hands the code to the plugin `wallet`, which asks for a
+  name. Not offered for 2FA codes, nor for any text with `otpauth` or `secret=`.
 - **Save contact**: see below.
 - **Add to 2FA**: see below.
 - **Delete**.
@@ -65,6 +67,18 @@ In continuous mode the scanner reads a code again and again while it stays in
 front of it. The plugin handles it once: no second entry, message, blink or
 write to the flash until the scanner has not seen it for 5 s. The same holds for
 up to four codes in front of the scanner at a time.
+
+### Codes for the wallet
+
+"Scan code" in the plugin `wallet` opens the reader. The next code that may go
+to the wallet opens it again with the code; it stays in the list here too.
+
+PDF417 stays PDF417. Barcodes show in the wallet as Code 128 and Data Matrix as
+QR, because passes know no other types: the content is the same, but a gate that
+asks for the original type does not take them.
+
+The wallet stores a code complete and unencrypted, also the password of a
+`WIFI:` code.
 
 ### Contacts
 

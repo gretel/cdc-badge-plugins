@@ -1,0 +1,124 @@
+{
+  "id": "wallet",
+  "version": "0.1.0",
+  "author": "krim",
+  "icon_bitmap": "00001FF010107FFC4004FFFE80028002803F802180298021803F8002FFFE0000",
+  "host_api_level_min": "0.9.4",
+  "linear_memory_kb": 4096,
+  "i18n": {
+    "default_language": "en",
+    "meta": {
+      "name": {
+        "en": "Wallet"
+      },
+      "description": {
+        "en": "Shows passes and tickets (.pkpass) and scanned codes as cards with their QR, Aztec, PDF417 or Code 128 code."
+      }
+    },
+    "strings": {
+      "no_code_short": {
+        "en": "no code"
+      },
+      "broken_short": {
+        "en": "unreadable"
+      },
+      "expired": {
+        "en": "expired"
+      },
+      "home_keys": {
+        "en": "[Y] Show  [3] Menu"
+      },
+      "code_keys": {
+        "en": "[Y] Details [3] Menu"
+      },
+      "loading": {
+        "en": "Reading passes..."
+      },
+      "drawing": {
+        "en": "Drawing the code..."
+      },
+      "empty": {
+        "en": "Wallet is empty"
+      },
+      "empty_hint": {
+        "en": "Scan a code, or copy .pkpass files over USB into the folder data/wallet"
+      },
+      "empty_keys": {
+        "en": "[Y] Scan code"
+      },
+      "m_scan": {
+        "en": "Scan code"
+      },
+      "m_details": {
+        "en": "Details"
+      },
+      "m_rename": {
+        "en": "Rename"
+      },
+      "m_delete": {
+        "en": "Delete"
+      },
+      "m_delete_all": {
+        "en": "Delete all"
+      },
+      "ask_delete": {
+        "en": "Delete {name}?"
+      },
+      "ask_delete_all": {
+        "en": "Delete all {n} passes?"
+      },
+      "deleted": {
+        "en": "Deleted"
+      },
+      "delete_failed": {
+        "en": "Not deleted"
+      },
+      "name_title": {
+        "en": "Name"
+      },
+      "scan_name": {
+        "en": "Code {n}"
+      },
+      "saved": {
+        "en": "Stored in the wallet"
+      },
+      "full": {
+        "en": "Wallet is full"
+      },
+      "not_saved": {
+        "en": "Not stored"
+      },
+      "expires": {
+        "en": "Expires"
+      },
+      "content": {
+        "en": "Code"
+      },
+      "file": {
+        "en": "File"
+      },
+      "why_no_fit": {
+        "en": "The badge cannot draw this code: it is too large for the screen or holds characters its type does not allow."
+      },
+      "why_no_code": {
+        "en": "This pass has no code the badge can show."
+      },
+      "why_broken": {
+        "en": "The file cannot be read as a pass."
+      },
+      "why_large": {
+        "en": "The file is larger than 1 MB."
+      },
+      "why_name": {
+        "en": "Rename the file: only letters A-Z, digits, dot, dash and underscore, at most 64 characters."
+      }
+    }
+  },
+  "capabilities": {
+    "vfat": true,
+    "provides": [
+      "wallet_add"
+    ]
+  },
+  "prerequisites": {}
+}

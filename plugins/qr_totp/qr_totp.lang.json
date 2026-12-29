@@ -48,6 +48,8 @@
       "m_show": "Text anzeigen",
       "m_qr": "Als QR-Code zeigen",
       "m_add_otp": "Zu 2FA hinzufügen",
+      "m_wallet": "In Wallet ablegen",
+      "wallet_hint": "Den Code für das Wallet vor den Scanner halten.",
       "m_contact": "Kontakt speichern",
       "m_delete": "Löschen",
       "m_delete_all": "Alle löschen",

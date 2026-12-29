@@ -1,0 +1,19 @@
+[package]
+name = "wallet"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+cdc-badge-plugin = { path = "../../sdk/cdc-badge-plugin", features = ["panic_handler"] }
+anyd        = { version = "=0.3.1", default-features = false, features = ["alloc", "encode", "qr", "aztec", "pdf417", "code128"] }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+rawzip      = { version = "0.5.3", default-features = false }
+serde_json  = { version = "1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+rawzip      = { version = "0.5.3", features = ["std"] }
