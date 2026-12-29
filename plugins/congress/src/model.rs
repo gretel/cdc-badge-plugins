@@ -3,7 +3,8 @@
 
 use alloc::vec::Vec;
 
-use crate::core::congress::Congress;
+use crate::conference::Conference;
+use crate::core::civil::Zone;
 use crate::friends::book::FriendBook;
 use crate::info::InfoCache;
 use crate::mine::alarms::AlarmBook;
@@ -29,6 +30,7 @@ pub struct Status {
 /// \brief Everything loaded from the cache plus the user's lists; filled by the app layer.
 #[derive(Debug, Clone, Default)]
 pub struct Model {
+    pub conference: Conference,
     schedule: Option<Schedule>,
     pub favs: FavSet,
     pub alarms: AlarmBook,
@@ -44,6 +46,13 @@ pub struct Model {
 }
 
 impl Model {
+    pub fn of(conference: Conference) -> Self {
+        Self {
+            conference,
+            ..Self::default()
+        }
+    }
+
     /// \brief Install a schedule and refresh the cached stage list.
     pub fn set_schedule(&mut self, s: Schedule) {
         self.stages = query::stages(&s);
@@ -100,22 +109,22 @@ impl Model {
     }
 
     /// \brief Timeline window of `day` and the spans of its "My day" events.
-    pub fn timeline(&self, day: &Day, offset_s: i32) -> Option<Timeline> {
+    pub fn timeline(&self, day: &Day, zone: Zone) -> Option<Timeline> {
         let s = self.schedule.as_ref()?;
-        let (w0, w1) = query::window_with(s, &self.stages, day, offset_s)?;
-        let spans = query::my_day(s, (&self.favs, &self.alarms), day, offset_s)
+        let (w0, w1) = query::window_with(s, &self.stages, day, zone)?;
+        let spans = query::my_day(s, (&self.favs, &self.alarms), day, zone)
             .into_iter()
             .map(|i| (s.events[i].start, s.events[i].end))
             .collect();
         Some((w0, w1, spans))
     }
 
-    /// \brief Congress span: official events' extent, else the default span of `year`.
-    pub fn span(&self, offset_s: i32, year: i32) -> (i64, i64) {
+    /// \brief Conference span: official events' extent, else the days of the conference.
+    pub fn span(&self, offset_s: i32) -> Option<(i64, i64)> {
         self.schedule
             .as_ref()
-            .and_then(|s| query::span(s, offset_s))
-            .unwrap_or_else(|| Congress { year }.default_span(offset_s))
+            .and_then(query::span)
+            .or_else(|| self.conference.span(offset_s))
     }
 }
 
@@ -131,6 +140,10 @@ mod tests {
     use alloc::vec;
 
     const OFF: i32 = 3600;
+    const ZONE: Zone = Zone {
+        offset_s: OFF,
+        cutoff_h: 6,
+    };
     const YEAR: i32 = 2026;
     const DESC: &str = "About A";
 
@@ -159,7 +172,7 @@ mod tests {
     }
 
     fn model_fixture() -> Model {
-        let mut b = ScheduleBuilder::new(YEAR);
+        let mut b = ScheduleBuilder::new(0);
         for n in 0..10u8 {
             b.add(
                 ev(&alloc::format!("f{n}"), "Filler", "Fork", t(27, 10 + n), ""),
@@ -234,7 +247,7 @@ mod tests {
         let mut m = model_fixture();
         let b = idx(&m, "Talk B");
         let key = m.schedule().unwrap().events[b].key;
-        let in_plan = |m: &Model| m.timeline(&d28(), OFF).unwrap().2.len();
+        let in_plan = |m: &Model| m.timeline(&d28(), ZONE).unwrap().2.len();
         assert_eq!(in_plan(&m), 1);
         m.alarms.upsert(AlarmEntry {
             key,
@@ -258,7 +271,7 @@ mod tests {
         assert!(!m.mine(999) && !m.alarm(999));
         assert_eq!(m.friends(999), 0);
         assert_eq!(m.desc(999), "");
-        assert!(Model::default().timeline(&d28(), OFF).is_none());
+        assert!(Model::default().timeline(&d28(), ZONE).is_none());
     }
 
     #[test]
@@ -276,7 +289,7 @@ mod tests {
     #[test]
     fn timeline_only_mine() {
         let m = model_fixture();
-        let (w0, w1, spans) = m.timeline(&d28(), OFF).unwrap();
+        let (w0, w1, spans) = m.timeline(&d28(), ZONE).unwrap();
         assert!(w0 < w1);
         assert_eq!(spans, vec![(t(28, 14), t(28, 14) + 1800)]);
     }
@@ -285,24 +298,21 @@ mod tests {
     fn replacing_and_clearing_schedule_refreshes_stages() {
         let mut m = model_fixture();
         assert_eq!(m.stages().len(), 1);
-        assert!(m.timeline(&d28(), OFF).is_some());
+        assert!(m.timeline(&d28(), ZONE).is_some());
         m.set_schedule(Schedule::default());
         assert!(m.stages().is_empty());
-        assert!(m.timeline(&d28(), OFF).is_none());
+        assert!(m.timeline(&d28(), ZONE).is_none());
         let mut m = model_fixture();
         m.clear_schedule();
         assert!(m.schedule().is_none());
         assert!(m.stages().is_empty());
-        assert!(m.timeline(&d28(), OFF).is_none());
+        assert!(m.timeline(&d28(), ZONE).is_none());
     }
 
     #[test]
     fn span_falls_back_to_default() {
         let m = model_fixture();
-        assert_eq!(m.span(OFF, YEAR), (t(27, 10), t(29, 12) + 1800));
-        assert_eq!(
-            Model::default().span(OFF, YEAR),
-            Congress { year: YEAR }.default_span(OFF)
-        );
+        assert_eq!(m.span(OFF), Some((t(27, 10), t(29, 12) + 1800)));
+        assert_eq!(Model::default().span(OFF), Conference::default().span(OFF));
     }
 }

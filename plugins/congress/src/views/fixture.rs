@@ -11,6 +11,7 @@ use super::{
     advance, day_state, my_plan_day, results, schedule_open, Cx, DayState, DetailState, EmptyKind,
     InfoState, Jump, MyDayState, ResultsState, Screen, StartState,
 };
+use crate::consts::DAY_CUTOFF_H;
 use crate::core::civil::{local_to_utc, SECS_PER_MIN};
 use crate::friends::book::Friend;
 use crate::i18n::Tr;
@@ -123,7 +124,11 @@ impl ManifestTr {
         Self(
             strings
                 .iter()
-                .filter_map(|(k, t)| Some((k.clone(), t[lang].as_str()?.to_string())))
+                .filter_map(|(k, t)| {
+                    // As on the badge, a text without a translation is shown in English.
+                    let text = t[lang].as_str().or_else(|| t["en"].as_str())?;
+                    Some((k.clone(), text.to_string()))
+                })
                 .collect(),
         )
     }
@@ -235,6 +240,8 @@ impl Fixture {
             data: &self.model,
             now: self.now,
             offset_s: OFFSET_S,
+            cutoff_h: DAY_CUTOFF_H,
+            clock_offset_s: OFFSET_S,
             battery: self.battery,
             tr: &*self.tr,
         }
@@ -298,7 +305,7 @@ fn desc_of(o: &Opts, n: usize) -> String {
 }
 
 fn fill_schedule(m: &mut Model, o: &Opts) {
-    let mut b = ScheduleBuilder::new(YEAR);
+    let mut b = ScheduleBuilder::new(0);
     for (stage, room) in STAGES.iter().enumerate() {
         for (day, &d) in DAYS.iter().enumerate() {
             for slot in 0..SLOTS {
@@ -429,7 +436,7 @@ pub fn screens(f: &Fixture) -> Vec<(&'static str, &'static str, Screen)> {
     let days = f
         .model
         .schedule()
-        .map_or(0, |s| query::days(s, cx.offset_s).len());
+        .map_or(0, |s| query::days(s, cx.zone()).len());
     let mut v: Vec<(&'static str, &'static str, Screen)> = ["sel0", "sel1", "sel2"]
         .into_iter()
         .enumerate()
@@ -521,6 +528,7 @@ pub fn screens(f: &Fixture) -> Vec<(&'static str, &'static str, Screen)> {
     ));
     for (state, k) in [
         ("nodata", EmptyKind::NoData),
+        ("noroom", EmptyKind::NoRoom),
         ("syncing", EmptyKind::Syncing),
         ("nothing", EmptyKind::NothingMine),
         ("nothingday", EmptyKind::NothingDay),

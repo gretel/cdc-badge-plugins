@@ -9,8 +9,9 @@ rejects. On top of that it requires a semver version and i18n.meta.name for
 the catalog and rejects unknown capability names, which the firmware ignores.
 Limits the firmware publishes in sdk/host_api.h are read from there.
 
-With --wasm it also checks that the built module's initial linear memory fits
-linear_memory_kb, as the firmware does at load:
+With --wasm it also checks the built module: its initial linear memory fits
+linear_memory_kb, as the firmware requires at load, the API level it exports is
+host_api_level_min, and it imports no function of a newer level:
   python tools/validate_manifest.py --wasm dist/hello_world.wasm dist/hello_world.meta.json
 """
 
@@ -34,6 +35,14 @@ def header_define(name: str) -> int:
 HOST_API_LEVEL_MAJOR = header_define("HOST_API_LEVEL_MAJOR")
 HOST_API_LEVEL_MINOR = header_define("HOST_API_LEVEL_MINOR")
 HOST_API_LEVEL_PATCH = header_define("HOST_API_LEVEL_PATCH")
+# What came with a patch level of the host API, as host_api.h documents it
+# ("Host API level 0.9.3"). Patch levels start with 0.9.3; functions of the
+# firmware versions before it belong to level 0.9.
+FUNCTION_LEVELS = dict.fromkeys((
+    "host_ui_announce", "host_ui_desc_amend", "host_ui_desc_begin", "host_ui_desc_commit",
+    "host_ui_desc_get", "host_ui_set_list_item_alt",
+), (0, 9, 3))
+CAPABILITY_LEVELS = {"uart_trigger": (0, 9, 4), "gpio_trigger": (0, 9, 4)}
 RMEM_NAME_MAX = header_define("HOST_RMEM_NAME_MAX")
 ECC_NAME_MAX = header_define("HOST_ECC_NAME_MAX")
 
@@ -55,6 +64,11 @@ LINEAR_MEMORY_DEFAULT_KB = 64
 WASM_PAGE_KB = 64
 WASM_SECTION_IMPORT = 2
 WASM_SECTION_MEMORY = 5
+WASM_SECTION_EXPORT = 7
+WASM_SECTION_CODE = 10
+WASM_OP_I32_CONST = 0x41
+WASM_OP_RETURN = 0x0F
+WASM_OP_END = 0x0B
 WASM_IMPORT_FUNC = 0
 WASM_IMPORT_TABLE = 1
 WASM_IMPORT_MEMORY = 2
@@ -161,17 +175,34 @@ def check_string_list(field: str, values, pattern=None, max_len=None) -> None:
             raise ManifestError(f"{field} entry '{v}' must match {pattern.pattern}")
 
 
-def check_api_level(level: str) -> None:
-    """MAJOR.MINOR[.PATCH], a missing PATCH is 0; the same major and a
-    (minor, patch) up to the host's."""
+def level_str(level: tuple) -> str:
+    return ".".join(map(str, level))
+
+
+def parse_api_level(level: str) -> tuple:
+    """MAJOR.MINOR[.PATCH], a missing PATCH is 0."""
     match = API_LEVEL_PATTERN.fullmatch(level)
     parts = [int(part or 0) for part in match.groups()] if match else []
     if not parts or any(part > UINT16_MAX for part in parts):
         raise ManifestError("host_api_level_min must be MAJOR.MINOR or MAJOR.MINOR.PATCH")
-    major, minor, patch = parts
+    return tuple(parts)
+
+
+def check_api_level(level: str) -> None:
+    """The same major and a (minor, patch) up to the host's."""
+    major, minor, patch = parse_api_level(level)
     if major != HOST_API_LEVEL_MAJOR or (minor, patch) > (HOST_API_LEVEL_MINOR, HOST_API_LEVEL_PATCH):
         raise ManifestError(f"host_api_level_min {level} is not provided by host API "
                             f"{HOST_API_LEVEL_MAJOR}.{HOST_API_LEVEL_MINOR}.{HOST_API_LEVEL_PATCH}")
+
+
+def check_needed_levels(manifest, needed) -> None:
+    """Older firmware must refuse a plugin that needs more than it provides."""
+    declared = parse_api_level(manifest["host_api_level_min"])
+    for name, level in sorted(needed.items()):
+        if level > declared:
+            raise ManifestError(f"{name} needs host_api_level_min {level_str(level)}, "
+                                f"the manifest says {manifest['host_api_level_min']}")
 
 
 def check_i18n(i18n) -> None:
@@ -353,6 +384,7 @@ def check_manifest(manifest) -> None:
     check_i18n(manifest.get("i18n", {}))
     caps = manifest.get("capabilities", {})
     check_capabilities(manifest["id"], caps)
+    check_needed_levels(manifest, {name: CAPABILITY_LEVELS[name] for name in caps if name in CAPABILITY_LEVELS})
     check_prerequisites(manifest.get("prerequisites", {}), caps)
 
 
@@ -369,9 +401,9 @@ def read_leb_u32(data: bytes, pos: int) -> tuple[int, int]:
             return value, pos
 
 
-def skip_name(data: bytes, pos: int) -> int:
+def read_name(data: bytes, pos: int) -> tuple[str, int]:
     length, pos = read_leb_u32(data, pos)
-    return pos + length
+    return data[pos:pos + length].decode(), pos + length
 
 
 def skip_limits(data: bytes, pos: int) -> int:
@@ -380,34 +412,92 @@ def skip_limits(data: bytes, pos: int) -> int:
     return read_leb_u32(data, pos)[1] if flags & WASM_LIMITS_HAS_MAX else pos
 
 
-def wasm_initial_memory_pages(data: bytes) -> int:
-    """Initial pages of memory 0, defined or imported; 0 without a memory."""
+def wasm_section(data: bytes, wanted: int) -> tuple[int, int]:
+    """(entry count, position of the first entry) of a section; (0, 0) without it."""
     if data[:4] != b"\0asm":
         raise ManifestError("wasm: bad magic")
     pos = 8
     while pos < len(data):
         section = data[pos]
         size, pos = read_leb_u32(data, pos + 1)
-        end = pos + size
-        if section == WASM_SECTION_MEMORY:
-            count, pos = read_leb_u32(data, pos)
-            if count:
-                return read_leb_u32(data, pos + 1)[0]
-        elif section == WASM_SECTION_IMPORT:
-            count, pos = read_leb_u32(data, pos)
-            for _ in range(count):
-                pos = skip_name(data, skip_name(data, pos))
-                kind = data[pos]
-                if kind == WASM_IMPORT_MEMORY:
-                    return read_leb_u32(data, pos + 2)[0]
-                if kind == WASM_IMPORT_FUNC:
-                    pos = read_leb_u32(data, pos + 1)[1]
-                elif kind == WASM_IMPORT_TABLE:
-                    pos = skip_limits(data, pos + 2)
-                else:
-                    pos += 3  # global: value type and mutability
-        pos = end
-    return 0
+        if section == wanted:
+            return read_leb_u32(data, pos)
+        pos += size
+    return 0, 0
+
+
+def wasm_imports(data: bytes) -> list[tuple[int, str, int]]:
+    """(kind, name, position of the type) of every import."""
+    imports = []
+    count, pos = wasm_section(data, WASM_SECTION_IMPORT)
+    for _ in range(count):
+        _module, pos = read_name(data, pos)
+        name, pos = read_name(data, pos)
+        kind = data[pos]
+        pos += 1
+        imports.append((kind, name, pos))
+        if kind == WASM_IMPORT_FUNC:
+            pos = read_leb_u32(data, pos)[1]
+        elif kind == WASM_IMPORT_TABLE:
+            pos = skip_limits(data, pos + 1)
+        elif kind == WASM_IMPORT_MEMORY:
+            pos = skip_limits(data, pos)
+        else:
+            pos += 2  # global: value type and mutability
+    return imports
+
+
+def wasm_initial_memory_pages(data: bytes) -> int:
+    """Initial pages of memory 0, defined or imported; 0 without a memory."""
+    for kind, _name, pos in wasm_imports(data):
+        if kind == WASM_IMPORT_MEMORY:
+            return read_leb_u32(data, pos + 1)[0]
+    count, pos = wasm_section(data, WASM_SECTION_MEMORY)
+    return read_leb_u32(data, pos + 1)[0] if count else 0
+
+
+def wasm_constant_export(data: bytes, wanted: str) -> Optional[int]:
+    """Value of an exported function that only returns a constant from 0 to
+    2^28 - 1; None without that export."""
+    index = None
+    count, pos = wasm_section(data, WASM_SECTION_EXPORT)
+    for _ in range(count):
+        name, pos = read_name(data, pos)
+        kind = data[pos]
+        value, pos = read_leb_u32(data, pos + 1)
+        if kind == WASM_IMPORT_FUNC and name == wanted:
+            index = value
+    if index is None:
+        return None
+    imported = sum(kind == WASM_IMPORT_FUNC for kind, _name, _pos in wasm_imports(data))
+    pos = wasm_section(data, WASM_SECTION_CODE)[1]
+    for _ in range(index - imported):
+        size, pos = read_leb_u32(data, pos)
+        pos += size
+    pos = read_leb_u32(data, pos)[1]
+    # No locals, i32.const, optional return, end. The constant is a signed
+    # LEB128, which reads as unsigned while it is not negative.
+    if data[pos:pos + 2] == bytes([0, WASM_OP_I32_CONST]):
+        value, pos = read_leb_u32(data, pos + 2)
+        pos += data[pos] == WASM_OP_RETURN
+        if data[pos] == WASM_OP_END:
+            return value
+    raise ManifestError(f"wasm: {wanted} does not return a constant")
+
+
+def check_wasm_api_level(manifest, wasm: bytes) -> None:
+    """The firmware reads the exports; without the patch export it takes 0."""
+    declared = parse_api_level(manifest["host_api_level_min"])
+    exported = tuple(wasm_constant_export(wasm, f"plugin_required_api_{part}")
+                     for part in ("major", "minor", "patch"))
+    if None in exported[:2]:
+        raise ManifestError("wasm: plugin_required_api_major or _minor is missing")
+    exported = (*exported[:2], exported[2] or 0)
+    if exported != declared:
+        raise ManifestError(f"wasm exports API level {level_str(exported)}, "
+                            f"host_api_level_min is {level_str(declared)}")
+    imported = {name for kind, name, _pos in wasm_imports(wasm) if kind == WASM_IMPORT_FUNC}
+    check_needed_levels(manifest, {name: level for name, level in FUNCTION_LEVELS.items() if name in imported})
 
 
 def check_wasm_memory(manifest, wasm: bytes) -> None:
@@ -427,7 +517,9 @@ def validate(path: Path, wasm_path: Optional[Path] = None) -> None:
                                  parse_constant=reject_constant)
         check_manifest(manifest)
         if wasm_path is not None:
-            check_wasm_memory(manifest, wasm_path.read_bytes())
+            wasm = wasm_path.read_bytes()
+            check_wasm_memory(manifest, wasm)
+            check_wasm_api_level(manifest, wasm)
     except (ManifestError, ValueError, OSError, IndexError) as e:
         fail(path, str(e))
     print(f"{path}: OK")
@@ -437,7 +529,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifests", nargs="+", help="Paths to meta.json files")
     parser.add_argument("--wasm", type=Path,
-                        help="built module of the one manifest given; its initial memory must fit linear_memory_kb")
+                        help="built module of the one manifest given; checks its memory and its API level")
     args = parser.parse_args()
     if args.wasm is not None and len(args.manifests) != 1:
         parser.error("--wasm takes exactly one manifest")

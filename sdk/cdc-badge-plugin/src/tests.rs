@@ -408,6 +408,7 @@ fn otpauth_uris_parse_into_totp_entries() {
         "otpauth://totp/alice",
         "otpauth://totp/alice?secret=ABC&algorithm=MD5",
         "otpauth://totp/al%2?secret=ABC",
+        "otpauth://totp/alice?secret=ABC&issuer=ACME%0Ax",
         "https://example.com/?secret=ABC",
     ] {
         assert_eq!(
@@ -802,7 +803,10 @@ fn describe_amend_refuses_a_text_over_the_cap() {
     let longest = "a".repeat(describe::AMEND_TEXT_MAX);
     let too_long = "a".repeat(describe::AMEND_TEXT_MAX + 1);
     assert_eq!(describe::amend(|edit| edit.alt(longest.as_str())), Ok(()));
-    assert_eq!(describe::amend(|edit| edit.alt(too_long.as_str())), Err(Error::InvalidArg));
+    assert_eq!(
+        describe::amend(|edit| edit.alt(too_long.as_str())),
+        Err(Error::InvalidArg)
+    );
     DESC_AMENDS.with_borrow(|a| assert!(a.is_empty()));
 }
 

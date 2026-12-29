@@ -154,7 +154,10 @@ pub fn stored_text(text: &str) -> Option<String> {
     let (scheme, body) = text.split_at("wifi:".len());
     let kept: Vec<&str> = split_unescaped(body, ';')
         .into_iter()
-        .filter(|f| strip_prefix_ci(f.trim_start(), "p:").is_none())
+        .filter(|f| {
+            f.split_once(':')
+                .is_none_or(|(key, _)| !key.trim().eq_ignore_ascii_case("p"))
+        })
         .collect();
     Some([scheme, &kept.join(";")].concat())
 }
@@ -244,6 +247,7 @@ mod tests {
         assert!(Wifi::parse(&stored).unwrap().lacks_password());
         assert_eq!(stored_text(&stored), Some(stored));
         assert_eq!(stored_text("wifi:p:x;S:a;;").unwrap(), "wifi:S:a;;");
+        assert_eq!(stored_text("WIFI:S:a; P :x;;").unwrap(), "WIFI:S:a;;");
     }
 
     #[test]

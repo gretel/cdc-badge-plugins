@@ -23,7 +23,7 @@ pub(super) fn items(cx: &Cx, day: usize) -> Vec<usize> {
     };
     let unfinished_only = cx
         .now
-        .filter(|&now| day_at(cx, day) == Some(query::day_of(now, cx.offset_s)));
+        .filter(|&now| day_at(cx, day) == Some(query::day_of(now, cx.zone())));
     my_day_list(cx, day)
         .into_iter()
         .filter(|&i| unfinished_only.is_none_or(|now| s.events[i].end > now))

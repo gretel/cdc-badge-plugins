@@ -1,0 +1,72 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//FOSDEM//FOSDEM 2027//EN
+CALSCALE:GREGORIAN
+METHOD:PUBLISH
+URL;VALUE=URI:https://fosdem.org/2027/schedule/
+SOURCE;VALUE=URI:https://fosdem.org/2027/schedule/ical
+NAME:FOSDEM 2027: Schedule
+X-WR-CALNAME:FOSDEM 2027: Schedule
+DESCRIPTION:Every talk at FOSDEM 2027.
+X-WR-CALDESC:Every talk at FOSDEM 2027.
+X-WR-TIMEZONE:Europe/Brussels
+REFRESH-INTERVAL;VALUE=DURATION:PT12H
+X-PUBLISHED-TTL:PT12H
+BEGIN:VEVENT
+UID:39ced1c2-cbc1-528d-af3e-7e649b87a22c@fosdem.org
+DTSTAMP:20261222T230000Z
+DTSTART:20270130T093000Z
+DTEND:20270130T100000Z
+SUMMARY:Wikipedia impact visualizer: an open dashboard for exploring\, asse
+ ssing and monitoring Wikipedia topics
+LOCATION:AW1.126\, ULB Solbosch Campus\, Brussels
+CATEGORIES:Open Research
+DESCRIPTION:The Wikipedia impact visualizer is an open-source dashboard for
+  exploring\, assessing and monitoring groups of Wikipedia articles. Buildi
+ ng on a prototype presented at FOSDEM 2026\, the project has evolved into 
+ a platform where users can create profiles based on their Wikimedia accoun
+ t\, upload their own datasets and generate interactive visualisations and 
+ statistics of Wikipedia content.\nThe dashboard supports the exploration o
+ f knowledge landscapes\, helping researchers\, volunteers and institutions
+  understand content coverage\, identify knowledge gaps\, monitor changes a
+URL:https://fosdem.org/2027/schedule/event/fosdem-2027-12281-wikipedia-impa
+ ct-visualizer-an-open-dashboard-for-exploring-assessing-and-monitoring-wik
+ ipedia-topics/
+GEO:50.812209;4.380858
+END:VEVENT
+BEGIN:VEVENT
+UID:3bf4fc64-4f39-52bc-b106-3c6ace103116@fosdem.org
+DTSTAMP:20261222T230000Z
+DTSTART:20270130T093000Z
+DTEND:20270130T095500Z
+SUMMARY:The State of OpenJDK
+LOCATION:AY2.108\, ULB Solbosch Campus\, Brussels
+CATEGORIES:Free Java
+DESCRIPTION:A review of the past year in the life of the OpenJDK Community\
+ , and a look at what’s ahead.\n\nDalibor Topić\nhttps://fosdem.org/2027
+ /schedule/event/fosdem-2027-11504-the-state-of-openjdk/
+URL:https://fosdem.org/2027/schedule/event/fosdem-2027-11504-the-state-of-o
+ penjdk/
+GEO:50.811441;4.381919
+END:VEVENT
+BEGIN:VEVENT
+UID:16efb0e6-f278-5cb4-aa7f-59cf4ad8b1c6@fosdem.org
+DTSTAMP:20261222T230000Z
+DTSTART:20270130T093000Z
+DTEND:20270130T095500Z
+SUMMARY:Making ERB Reactive: What an HTML-Aware Ruby Parser Makes Possible
+LOCATION:AY2.112\, ULB Solbosch Campus\, Brussels
+CATEGORIES:Ruby
+DESCRIPTION:ERB has been part of Ruby for decades\, but its relationship wi
+ th HTML has remained surprisingly superficial. Templates are largely treat
+ ed as strings\, leaving tooling and runtime systems with little understand
+ ing of the structure of the HTML they produce.\nHerb is an open-source\, H
+ TML-aware parser and toolchain for ERB. With Rails 8.2\, Herb becomes the 
+ default engine for HTML+ERB templates\, bringing structural understanding 
+ directly into Rails’ view layer.\nIn this talk\, I’ll explore how unde
+ rstanding the structure of ERB templates can enable a different approach t
+URL:https://fosdem.org/2027/schedule/event/fosdem-2027-12947-making-erb-rea
+ ctive-what-an-html-aware-ruby-parser-makes-possible/
+GEO:50.811441;4.381919
+END:VEVENT
+END:VCALENDAR

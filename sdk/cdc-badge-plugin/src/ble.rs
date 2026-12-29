@@ -372,7 +372,13 @@ impl Track {
         let mut count = max;
         check(unsafe { ffi::host_ble_track_samples(raw.as_mut_ptr(), &mut count) })?;
         raw.truncate(count.min(max));
-        Ok(raw.iter().map(|s| RssiSample { rssi: s.rssi, age_ms: s.age_ms }).collect())
+        Ok(raw
+            .iter()
+            .map(|s| RssiSample {
+                rssi: s.rssi,
+                age_ms: s.age_ms,
+            })
+            .collect())
     }
 }
 

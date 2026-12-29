@@ -6,9 +6,10 @@
 #include "host_api.h"
 #include "plugin_lifecycle.h"
 
-uint16_t plugin_required_api_major(void) { return HOST_API_LEVEL_MAJOR; }
-uint16_t plugin_required_api_minor(void) { return HOST_API_LEVEL_MINOR; }
-uint16_t plugin_required_api_patch(void) { return HOST_API_LEVEL_PATCH; }
+/* CMakeLists.txt sets PLUGIN_API_* from host_api_level_min in meta.json. */
+uint16_t plugin_required_api_major(void) { return PLUGIN_API_MAJOR; }
+uint16_t plugin_required_api_minor(void) { return PLUGIN_API_MINOR; }
+uint16_t plugin_required_api_patch(void) { return PLUGIN_API_PATCH; }
 
 int plugin_init  (void) { return 0; }
 int plugin_deinit(void) { return 0; }

@@ -1,10 +1,10 @@
 # Congress plugin: agent interface
 
-The `congress` plugin shows the Chaos Communication Congress schedule on the CDC Badge. Its "My plan" view lists favorite talks and alarms. An agent can read and change that list through the badge command line, without opening the plugin.
+The `congress` plugin ("Schedule") shows the schedule of a conference on the CDC Badge; the user selects the conference in its settings, by default the 40C3. All commands work on the selected conference. Its "My plan" view lists favorite talks and alarms. An agent can read and change that list through the badge command line, without opening the plugin.
 
 ## Schedule source
 
-`https://api.events.ccc.de/congress/{year}/ical/events/` (iCal feed). Every event has a `UID`. All commands use the exact `UID` as `<id>`. Fetch the feed yourself to pick talks. Events from sources other than the feed (for example shifts) are addressed by their own UID too.
+The iCal feeds of the conferences are listed in `conferences.json` of this repository; the 40C3 is `https://api.events.ccc.de/congress/2026/ical/events/`. Every event has a `UID`. All commands use the exact `UID` as `<id>`. Fetch the feed yourself to pick talks. Events from sources other than the feed (for example shifts) are addressed by their own UID too.
 
 ## Reaching the badge
 

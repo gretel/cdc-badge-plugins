@@ -4,8 +4,8 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use crate::consts::{DAY_CUTOFF_H, STAGE_MIN_EVENTS};
-use crate::core::civil::{local_to_utc, to_local, SECS_PER_DAY, SECS_PER_HOUR};
+use crate::consts::STAGE_MIN_EVENTS;
+use crate::core::civil::{local_to_utc, to_local, Zone, SECS_PER_DAY, SECS_PER_HOUR};
 use crate::mine::alarms::AlarmBook;
 use crate::mine::favs::FavSet;
 use crate::schedule::model::{Schedule, F_HUB_FAV, F_OFFICIAL, F_PERSONAL};
@@ -21,9 +21,12 @@ pub struct Day {
     pub day: u8,
 }
 
-/// \brief Congress day of a start time: local date of `start - DAY_CUTOFF_H`.
-pub fn day_of(start: i64, offset_s: i32) -> Day {
-    let l = to_local(start - i64::from(DAY_CUTOFF_H) * SECS_PER_HOUR, offset_s);
+/// \brief Congress day of a start time: local date of `start` less the hours before a day begins.
+pub fn day_of(start: i64, zone: Zone) -> Day {
+    let l = to_local(
+        start - i64::from(zone.cutoff_h) * SECS_PER_HOUR,
+        zone.offset_s,
+    );
     Day {
         year: l.year,
         month: l.month,
@@ -32,28 +35,28 @@ pub fn day_of(start: i64, offset_s: i32) -> Day {
 }
 
 /// \brief UTC times that belong to a congress day.
-fn day_span(day: &Day, offset_s: i32) -> Range<i64> {
+fn day_span(day: &Day, zone: Zone) -> Range<i64> {
     let start = local_to_utc(
         day.year,
         day.month,
         day.day,
-        DAY_CUTOFF_H as u8,
+        zone.cutoff_h,
         0,
-        offset_s,
+        zone.offset_s,
     );
     start..start + SECS_PER_DAY
 }
 
 /// \brief UTC time of the full local hour `hour` of a congress day; hours before the day cutoff are after midnight.
-pub fn hour_of_day(day: &Day, hour: u8, offset_s: i32) -> i64 {
+pub fn hour_of_day(day: &Day, hour: u8, zone: Zone) -> i64 {
     let hours =
-        (i64::from(hour) - i64::from(DAY_CUTOFF_H)).rem_euclid(SECS_PER_DAY / SECS_PER_HOUR);
-    day_span(day, offset_s).start + hours * SECS_PER_HOUR
+        (i64::from(hour) - i64::from(zone.cutoff_h)).rem_euclid(SECS_PER_DAY / SECS_PER_HOUR);
+    day_span(day, zone).start + hours * SECS_PER_HOUR
 }
 
 /// \brief Positions of the events of a congress day; events are in start order.
-fn day_range(s: &Schedule, day: &Day, offset_s: i32) -> Range<usize> {
-    let span = day_span(day, offset_s);
+fn day_range(s: &Schedule, day: &Day, zone: Zone) -> Range<usize> {
+    let span = day_span(day, zone);
     let first = s.events.partition_point(|e| e.start < span.start);
     first..s.events.partition_point(|e| e.start < span.end)
 }
@@ -63,7 +66,7 @@ fn is_official(s: &Schedule, i: usize) -> bool {
 }
 
 /// \brief Days with official, personal or hub favorite events, or all event days when there are no official ones.
-pub fn days(s: &Schedule, offset_s: i32) -> Vec<Day> {
+pub fn days(s: &Schedule, zone: Zone) -> Vec<Day> {
     let flags = if (0..s.events.len()).any(|i| is_official(s, i)) {
         F_OFFICIAL | F_PERSONAL | F_HUB_FAV
     } else {
@@ -75,8 +78,8 @@ pub fn days(s: &Schedule, offset_s: i32) -> Vec<Day> {
         .iter()
         .find(|e| flags == 0 || e.flags & flags != 0)
     {
-        let day = day_of(e.start, offset_s);
-        from = day_range(s, &day, offset_s).end;
+        let day = day_of(e.start, zone);
+        from = day_range(s, &day, zone).end;
         v.push(day);
     }
     v
@@ -84,29 +87,29 @@ pub fn days(s: &Schedule, offset_s: i32) -> Vec<Day> {
 
 /// \brief Rooms with at least `STAGE_MIN_EVENTS` official events, in case-insensitive name order.
 pub fn stages(s: &Schedule) -> Vec<u8> {
+    let mut counts = alloc::vec![0usize; s.rooms.len()];
+    for e in s.events.iter().filter(|e| e.flags & F_OFFICIAL != 0) {
+        if let Some(n) = counts.get_mut(usize::from(e.room)) {
+            *n += 1;
+        }
+    }
     let mut v: Vec<u8> = (0..s.rooms.len() as u8)
-        .filter(|&r| {
-            s.events
-                .iter()
-                .filter(|e| e.room == r && e.flags & F_OFFICIAL != 0)
-                .count()
-                >= STAGE_MIN_EVENTS
-        })
+        .filter(|&r| counts[usize::from(r)] >= STAGE_MIN_EVENTS)
         .collect();
     v.sort_by_cached_key(|&r| s.rooms[usize::from(r)].to_lowercase());
     v
 }
 
 /// \brief Timeline window of a day: official stage events' extent on whole local hours, at least 8 hours.
-pub fn window(s: &Schedule, day: &Day, offset_s: i32) -> Option<(i64, i64)> {
-    window_with(s, &stages(s), day, offset_s)
+pub fn window(s: &Schedule, day: &Day, zone: Zone) -> Option<(i64, i64)> {
+    window_with(s, &stages(s), day, zone)
 }
 
 /// \brief `window` with the stage list of `stages(s)` supplied by the caller.
-pub fn window_with(s: &Schedule, stage: &[u8], day: &Day, offset_s: i32) -> Option<(i64, i64)> {
+pub fn window_with(s: &Schedule, stage: &[u8], day: &Day, zone: Zone) -> Option<(i64, i64)> {
     let mut lo = i64::MAX;
     let mut hi = i64::MIN;
-    for e in &s.events[day_range(s, day, offset_s)] {
+    for e in &s.events[day_range(s, day, zone)] {
         if e.flags & F_OFFICIAL != 0 && stage.contains(&e.room) {
             lo = lo.min(e.start);
             hi = hi.max(e.end);
@@ -115,7 +118,7 @@ pub fn window_with(s: &Schedule, stage: &[u8], day: &Day, offset_s: i32) -> Opti
     if lo > hi {
         return None;
     }
-    let off = i64::from(offset_s);
+    let off = i64::from(zone.offset_s);
     let mut w0 = (lo + off).div_euclid(SECS_PER_HOUR) * SECS_PER_HOUR - off;
     let mut w1 = -((-(hi + off)).div_euclid(SECS_PER_HOUR)) * SECS_PER_HOUR - off;
     let missing = WINDOW_MIN_HOURS - (w1 - w0) / SECS_PER_HOUR;
@@ -127,8 +130,8 @@ pub fn window_with(s: &Schedule, stage: &[u8], day: &Day, offset_s: i32) -> Opti
 }
 
 /// \brief Event indices of a congress day in schedule order.
-pub fn day_events(s: &Schedule, day: &Day, official_only: bool, offset_s: i32) -> Vec<usize> {
-    day_range(s, day, offset_s)
+pub fn day_events(s: &Schedule, day: &Day, official_only: bool, zone: Zone) -> Vec<usize> {
+    day_range(s, day, zone)
         .filter(|&i| !official_only || is_official(s, i))
         .collect()
 }
@@ -140,8 +143,8 @@ pub fn is_mine(s: &Schedule, favs: &FavSet, i: usize) -> bool {
 }
 
 /// \brief "My day" events of a congress day: favorites, personal events and events with an alarm.
-pub fn my_day(s: &Schedule, mine: (&FavSet, &AlarmBook), day: &Day, offset_s: i32) -> Vec<usize> {
-    day_events(s, day, false, offset_s)
+pub fn my_day(s: &Schedule, mine: (&FavSet, &AlarmBook), day: &Day, zone: Zone) -> Vec<usize> {
+    day_events(s, day, false, zone)
         .into_iter()
         .filter(|&i| in_my_day(s, mine, i))
         .collect()
@@ -162,7 +165,7 @@ pub fn conflicts(s: &Schedule, mine: (&FavSet, &AlarmBook), i: usize) -> Vec<usi
 }
 
 /// \brief First official start and last official end.
-pub fn span(s: &Schedule, _offset_s: i32) -> Option<(i64, i64)> {
+pub fn span(s: &Schedule) -> Option<(i64, i64)> {
     let mut it = s.events.iter().filter(|e| e.flags & F_OFFICIAL != 0);
     let first = it.next()?;
     Some(it.fold((first.start, first.end), |(lo, hi), e| {
@@ -181,7 +184,15 @@ mod tests {
     use alloc::vec;
 
     const OFF: i32 = 3600;
+    const ZONE: Zone = zone(OFF);
     const STAGES: [&str; 5] = ["modify", "Fork", "access", "inspect", "distribute"];
+
+    const fn zone(offset_s: i32) -> Zone {
+        Zone {
+            offset_s,
+            cutoff_h: 6,
+        }
+    }
 
     fn local(y: i32, m: u8, d: u8, h: u8, mi: u8) -> i64 {
         local_to_utc(y, m, d, h, mi, OFF)
@@ -213,7 +224,7 @@ mod tests {
 
     /// Ten filler events per stage on day 27, plus a day 28 programme.
     fn build(party_hour: u8) -> Schedule {
-        let mut b = ScheduleBuilder::new(2026);
+        let mut b = ScheduleBuilder::new(0);
         for (r, room) in STAGES.iter().enumerate() {
             for n in 0..STAGE_MIN_EVENTS as u8 {
                 let t = local(2026, 12, 27, 10 + n, 0);
@@ -278,9 +289,9 @@ mod tests {
 
     #[test]
     fn after_midnight_same_day() {
-        assert_eq!(day_of(local(2026, 12, 29, 1, 30), OFF), d28());
+        assert_eq!(day_of(local(2026, 12, 29, 1, 30), ZONE), d28());
         assert_eq!(
-            day_of(local(2026, 12, 29, 6, 0), OFF),
+            day_of(local(2026, 12, 29, 6, 0), ZONE),
             Day {
                 year: 2026,
                 month: 12,
@@ -291,10 +302,10 @@ mod tests {
 
     #[test]
     fn hours_of_a_day_run_past_midnight() {
-        assert_eq!(hour_of_day(&d28(), 6, OFF), local(2026, 12, 28, 6, 0));
-        assert_eq!(hour_of_day(&d28(), 23, OFF), local(2026, 12, 28, 23, 0));
-        assert_eq!(hour_of_day(&d28(), 0, OFF), local(2026, 12, 29, 0, 0));
-        assert_eq!(hour_of_day(&d28(), 5, OFF), local(2026, 12, 29, 5, 0));
+        assert_eq!(hour_of_day(&d28(), 6, ZONE), local(2026, 12, 28, 6, 0));
+        assert_eq!(hour_of_day(&d28(), 23, ZONE), local(2026, 12, 28, 23, 0));
+        assert_eq!(hour_of_day(&d28(), 0, ZONE), local(2026, 12, 29, 0, 0));
+        assert_eq!(hour_of_day(&d28(), 5, ZONE), local(2026, 12, 29, 5, 0));
     }
 
     #[test]
@@ -314,7 +325,7 @@ mod tests {
     fn days_lists_official_days() {
         let s = fixture();
         assert_eq!(
-            days(&s, OFF),
+            days(&s, ZONE),
             vec![
                 Day {
                     year: 2026,
@@ -328,7 +339,7 @@ mod tests {
 
     #[test]
     fn days_include_days_of_personal_and_hub_favorite_events() {
-        let mut b = ScheduleBuilder::new(2026);
+        let mut b = ScheduleBuilder::new(0);
         let t = |d, h| local(2026, 12, d, h, 0);
         b.add(ev("o", "Open", "access", t(28, 10), t(28, 11), true), 0);
         b.add(
@@ -346,14 +357,14 @@ mod tests {
             month: 12,
             day,
         };
-        assert_eq!(days(&s, OFF), vec![d(26), d(28), d(30)]);
+        assert_eq!(days(&s, ZONE), vec![d(26), d(28), d(30)]);
     }
 
     #[test]
     fn window_ignores_parties() {
         let s = fixture();
         assert_eq!(
-            window(&s, &d28(), OFF),
+            window(&s, &d28(), ZONE),
             Some((local(2026, 12, 28, 10, 0), local(2026, 12, 28, 22, 0)))
         );
         assert_eq!(
@@ -364,7 +375,7 @@ mod tests {
                     month: 12,
                     day: 30
                 },
-                OFF
+                ZONE
             ),
             None
         );
@@ -372,19 +383,19 @@ mod tests {
 
     #[test]
     fn window_min_eight_hours_and_whole_hours() {
-        let mut b = ScheduleBuilder::new(2026);
+        let mut b = ScheduleBuilder::new(0);
         for n in 0..STAGE_MIN_EVENTS as u8 {
             let t = local(2026, 12, 28, 12, 20) + i64::from(n) * 60;
             b.add(ev(&alloc::format!("e{n}"), "E", "s", t, t + 60, true), 0);
         }
         let s = b.finish(0).0;
-        let (w0, w1) = window(&s, &d28(), OFF).unwrap();
+        let (w0, w1) = window(&s, &d28(), ZONE).unwrap();
         assert_eq!(w1 - w0, 8 * 3600);
         assert_eq!(w0, local(2026, 12, 28, 9, 0));
     }
 
     fn stage_schedule(offset: i32, evs: &[(&str, &str, i64, i64, bool)]) -> Schedule {
-        let mut b = ScheduleBuilder::new(2026);
+        let mut b = ScheduleBuilder::new(0);
         for n in 0..STAGE_MIN_EVENTS as u8 {
             let t = local_to_utc(2026, 12, 27, 10 + n, 0, offset);
             b.add(ev(&alloc::format!("f{n}"), "F", "S", t, t + 600, true), 0);
@@ -405,7 +416,7 @@ mod tests {
                 ("party", "S", t(23, 0), t(23, 59), false),
             ],
         );
-        let (w0, w1) = window(&s, &d28(), OFF).unwrap();
+        let (w0, w1) = window(&s, &d28(), ZONE).unwrap();
         assert_eq!((w1 - w0) / 3600, 8);
         assert_eq!(w0, t(9, 0));
     }
@@ -415,7 +426,7 @@ mod tests {
         let t = |d, h| local(2026, 12, d, h, 0);
         let s = stage_schedule(OFF, &[("late", "S", t(28, 22), t(29, 2), true)]);
         assert_eq!(
-            window(&s, &d28(), OFF),
+            window(&s, &d28(), ZONE),
             Some((t(28, 22) - 2 * 3600, t(29, 2) + 2 * 3600))
         );
     }
@@ -425,9 +436,9 @@ mod tests {
         let off = -5 * 3600;
         let t = |h, m| local_to_utc(2026, 12, 28, h, m, off);
         let s = stage_schedule(off, &[("x", "S", t(12, 20), t(13, 10), true)]);
-        let day = day_of(t(12, 20), off);
+        let day = day_of(t(12, 20), zone(off));
         assert_eq!(day, d28());
-        let (w0, w1) = window(&s, &day, off).unwrap();
+        let (w0, w1) = window(&s, &day, zone(off)).unwrap();
         assert_eq!((w1 - w0) / 3600, 8);
         assert_eq!(w0, t(9, 0));
         assert_eq!(w1, t(17, 0));
@@ -452,19 +463,29 @@ mod tests {
         let s = fixture();
         let f = favs(&s, &["Close"]);
         let none = AlarmBook::default();
-        assert_eq!(my_day(&s, (&f, &none), &d28(), OFF), vec![idx(&s, "Close")]);
         assert_eq!(
-            my_day(&s, (&FavSet::default(), &alarm_on(&s, "Open")), &d28(), OFF),
+            my_day(&s, (&f, &none), &d28(), ZONE),
+            vec![idx(&s, "Close")]
+        );
+        assert_eq!(
+            my_day(
+                &s,
+                (&FavSet::default(), &alarm_on(&s, "Open")),
+                &d28(),
+                ZONE
+            ),
             vec![idx(&s, "Open")]
         );
-        assert!(day_events(&s, &d28(), true, OFF).len() < day_events(&s, &d28(), false, OFF).len());
+        assert!(
+            day_events(&s, &d28(), true, ZONE).len() < day_events(&s, &d28(), false, ZONE).len()
+        );
     }
 
     #[test]
     fn span_official_only() {
         let s = fixture();
         assert_eq!(
-            span(&s, OFF),
+            span(&s),
             Some((local(2026, 12, 27, 10, 0), local(2026, 12, 28, 22, 0)))
         );
     }

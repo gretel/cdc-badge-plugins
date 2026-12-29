@@ -172,13 +172,12 @@ pub fn apply_favs(cmd: AgentCmd, model: &mut Model) -> Result<(), String> {
 mod host {
     use super::*;
     use crate::cache;
-    use crate::consts::{NVS_ALARMS, NVS_FAVS};
     use crate::i18n::{SdkTr, Tr};
     use crate::mine::alarms::{self, AlarmBook, AlarmError};
     use crate::mine::alarms_host::{clear, set};
     use crate::mine::favs::{self, FavSet};
     use crate::prefs;
-    use cdc_badge_plugin::{cmd, nvs, Error};
+    use cdc_badge_plugin::{cmd, nvs, time, Error};
     use core::result::Result;
 
     const ERR_LOAD: &str = "load failed";
@@ -218,8 +217,13 @@ mod host {
         command: AgentCmd,
         model: &mut Model,
         tr: &dyn Tr,
-        offset_s: i32,
     ) -> Result<Vec<String>, String> {
+        let (favs_key, alarms_key) = (model.conference.favs_key(), model.conference.alarms_key());
+        let calendar = model.schedule().and_then(|s| s.offset_s);
+        let offset_s = model
+            .conference
+            .zone(calendar, time::timezone_offset())
+            .offset_s;
         match command {
             AgentCmd::List(offset) => {
                 return Ok(list_page(
@@ -230,14 +234,14 @@ mod host {
             }
             AgentCmd::Fav(_) | AgentCmd::Unfav(_) => {
                 apply_favs(command, model)?;
-                save(NVS_FAVS, &model.favs.to_blob())?;
+                save(&favs_key, &model.favs.to_blob())?;
             }
             AgentCmd::Unalarm(uid) => {
                 let mut book = core::mem::take(&mut model.alarms);
                 let r = clear(&mut book, event_key(&uid, "", 0)).map_err(alarm_err);
                 model.alarms = book;
                 r?;
-                save(NVS_ALARMS, &model.alarms.to_blob())?;
+                save(&alarms_key, &model.alarms.to_blob())?;
             }
             AgentCmd::Alarm(uid, travel) => {
                 let mut book = core::mem::take(&mut model.alarms);
@@ -250,9 +254,9 @@ mod host {
                     });
                 model.alarms = book;
                 r?;
-                save(NVS_ALARMS, &model.alarms.to_blob())?;
+                save(&alarms_key, &model.alarms.to_blob())?;
                 if model.favs.insert(event_key(&uid, "", 0)) {
-                    save(NVS_FAVS, &model.favs.to_blob())?;
+                    save(&favs_key, &model.favs.to_blob())?;
                 }
             }
         }
@@ -260,7 +264,7 @@ mod host {
     }
 
     /// \brief Parse `command`, load what it needs, execute it; for `plugin_on_cmd`.
-    pub fn run(command: &str, offset_s: i32) -> Result<Vec<String>, String> {
+    pub fn run(command: &str) -> Result<Vec<String>, String> {
         let c = parse(command).map_err(|e| {
             String::from(match e {
                 AgentError::Unknown => "unknown command",
@@ -268,25 +272,33 @@ mod host {
                 AgentError::TravelRange => "travel out of range",
             })
         })?;
-        let mut model = Model::default();
+        let mut model = Model::of(cache::selected_conference());
         if matches!(
             c,
             AgentCmd::List(_) | AgentCmd::Fav(_) | AgentCmd::Unfav(_) | AgentCmd::Alarm(..)
         ) {
-            model.favs = load_blob(NVS_FAVS, favs::BLOB_MAX, FavSet::from_blob)?;
+            model.favs = load_blob(
+                &model.conference.favs_key(),
+                favs::BLOB_MAX,
+                FavSet::from_blob,
+            )?;
         }
         if matches!(
             c,
             AgentCmd::List(_) | AgentCmd::Alarm(..) | AgentCmd::Unalarm(_)
         ) {
-            model.alarms = load_blob(NVS_ALARMS, alarms::BLOB_MAX, AlarmBook::from_blob)?;
+            model.alarms = load_blob(
+                &model.conference.alarms_key(),
+                alarms::BLOB_MAX,
+                AlarmBook::from_blob,
+            )?;
         }
         if matches!(c, AgentCmd::List(_) | AgentCmd::Alarm(..)) {
-            if let Some(s) = cache::load_schedule() {
+            if let Some(s) = cache::load_schedule_of(&model.conference) {
                 model.set_schedule(s);
             }
         }
-        execute(c, &mut model, &SdkTr, offset_s)
+        execute(c, &mut model, &SdkTr)
     }
 
     /// \brief Send the reply lines; an `Err` reason goes out as the last line and the result is the failure code.
@@ -338,7 +350,7 @@ mod tests {
     }
 
     fn model_fixture() -> Model {
-        let mut b = ScheduleBuilder::new(2026);
+        let mut b = ScheduleBuilder::new(0);
         b.add(ev("late", "Late", "Fork", 29, 12), F_PERSONAL);
         b.add(ev(UID_A, "Talk A", "Fork", 28, 14), 0);
         b.add(ev("hub", "Hub talk", "Hall X", 28, 16), F_HUB_FAV);
@@ -476,7 +488,7 @@ mod tests {
 
     #[test]
     fn list_line_stays_one_line() {
-        let mut b = ScheduleBuilder::new(2026);
+        let mut b = ScheduleBuilder::new(0);
         b.add(
             ev("x", "Two\nlines\r\tof title", "Hall\nX", 28, 14),
             F_PERSONAL,
@@ -493,7 +505,7 @@ mod tests {
 
     #[test]
     fn uid_with_whitespace_is_listed_as_dash() {
-        let mut b = ScheduleBuilder::new(2026);
+        let mut b = ScheduleBuilder::new(0);
         b.add(ev("a b", "Spaced", "Fork", 28, 14), F_PERSONAL);
         b.add(ev("a\tb", "Tabbed", "Fork", 28, 15), F_PERSONAL);
         let mut m = Model::default();
@@ -520,7 +532,7 @@ mod tests {
 
     #[test]
     fn list_line_cut_to_200() {
-        let mut b = ScheduleBuilder::new(2026);
+        let mut b = ScheduleBuilder::new(0);
         let title = "ä".repeat(60);
         let room = "ä".repeat(32);
         b.add(ev("x", &title, &room, 28, 14), F_PERSONAL);
@@ -541,7 +553,7 @@ mod tests {
 
     #[test]
     fn empty_uid_listed_as_dash_and_unresolvable() {
-        let mut b = ScheduleBuilder::new(2026);
+        let mut b = ScheduleBuilder::new(0);
         b.add(ev("", "No uid", "Fork", 28, 14), F_PERSONAL);
         let mut m = Model::default();
         m.set_schedule(b.finish(0).0);

@@ -32,13 +32,16 @@ pub fn untag_bucket(src_hash: u64, file: &[u8]) -> Option<&[u8]> {
 #[cfg(target_arch = "wasm32")]
 mod io {
     use super::{tag_bucket, uids_match, untag_bucket, TAG_LEN};
+    use crate::conference::{self, Conference};
     use crate::consts::{
-        BUCKETS_MAX, BUCKET_MAX, FILE_INDEX, FILE_UIDS, INDEX_MAX_BYTES, INFO_MAX_BYTES,
-        NVS_SCHED_AT, UIDS_MAX_BYTES,
+        BUCKETS_MAX, BUCKET_MAX, CONFERENCES_FILE_MAX, CONF_BLOB_MAX, FILE_CONFERENCES, FILE_INDEX,
+        FILE_MAX, FILE_UIDS, INDEX_MAX_BYTES, INFO_MAX_BYTES, NVS_CONF, NVS_SCHED_AT,
+        UIDS_MAX_BYTES,
     };
     use crate::info::store::{self, FILE_NAME as FILE_INFO};
     use crate::info::InfoCache;
-    use crate::prefs::{self, absent_ok, or_log};
+    use crate::net::yield_now;
+    use crate::prefs::{self, absent_ok, or_log, warn_err};
     use crate::schedule::model::Schedule;
     use crate::schedule::store::{decode_index, decode_uids, encode_index, encode_uids};
     use alloc::vec::Vec;
@@ -55,12 +58,12 @@ mod io {
     }
 
     /// \brief The cached index without UIDs.
-    pub fn load_index() -> Option<Schedule> {
+    fn load_index() -> Option<Schedule> {
         decode_index(&read_file(FILE_INDEX, INDEX_MAX_BYTES)?).ok()
     }
 
     /// \brief The cached schedule; the UIDs are empty when `u.bin` is missing, damaged or belongs to another index.
-    pub fn load_schedule() -> Option<Schedule> {
+    fn load_schedule() -> Option<Schedule> {
         let mut s = load_index()?;
         s.uids = read_file(FILE_UIDS, UIDS_MAX_BYTES)
             .and_then(|b| decode_uids(&b, s.events.len()).ok())
@@ -79,25 +82,97 @@ mod io {
         untag_bucket(src_hash, &file).map(<[u8]>::to_vec)
     }
 
-    /// \brief Store buckets and UIDs first and the index last, then delete unused bucket files.
-    pub fn save_schedule(s: &Schedule, buckets: &[Vec<u8>]) -> Result<()> {
-        if buckets.len() > BUCKETS_MAX {
-            return Err(Error::InvalidArg);
+    /// \brief What `save_schedule` found room for.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Kept {
+        All,
+        WithoutDescriptions,
+        Nothing,
+    }
+
+    /// \brief Write a schedule file in a step of its own.
+    async fn write(name: &str, data: Vec<u8>) -> Result<()> {
+        yield_now().await;
+        fs::write(name, &data)
+    }
+
+    fn remove_buckets(from: usize) {
+        for name in (from..BUCKETS_MAX).map(bucket_name) {
+            warn_err(&name, absent_ok(fs::remove(&name)));
         }
-        for (i, b) in buckets.iter().enumerate() {
-            fs::write(&bucket_name(i), &tag_bucket(s.src_hash, b))?;
-        }
-        fs::write(FILE_UIDS, &encode_uids(s))?;
-        fs::write(FILE_INDEX, &encode_index(s))?;
-        for i in buckets.len()..BUCKETS_MAX {
-            absent_ok(fs::remove(&bucket_name(i)))?;
+    }
+
+    async fn save_buckets(s: &Schedule, buckets: &[Vec<u8>]) -> Result<()> {
+        for (i, b) in buckets.iter().take(BUCKETS_MAX).enumerate() {
+            write(&bucket_name(i), tag_bucket(s.src_hash, b)).await?;
         }
         Ok(())
     }
 
+    /// \brief UIDs first, the index last: only an index makes the other files valid.
+    async fn save_index(s: &Schedule) -> Result<()> {
+        write(FILE_UIDS, encode_uids(s)).await?;
+        write(FILE_INDEX, encode_index(s)).await
+    }
+
+    /// \brief Store the schedule in steps. When the volume has no room for all of it, the descriptions are left out;
+    ///        when even that fails, no schedule file stays behind.
+    pub async fn save_schedule(s: &Schedule, buckets: &[Vec<u8>]) -> Kept {
+        let all = match save_buckets(s, buckets).await {
+            Ok(()) => save_index(s).await,
+            e => e,
+        };
+        let Err(e) = all else {
+            remove_buckets(buckets.len());
+            return Kept::All;
+        };
+        warn_err(FILE_INDEX, Err(e));
+        remove_buckets(0);
+        let Err(e) = save_index(s).await else {
+            return Kept::WithoutDescriptions;
+        };
+        warn_err(FILE_INDEX, Err(e));
+        for name in [FILE_INDEX, FILE_UIDS] {
+            warn_err(name, absent_ok(fs::remove(name)));
+        }
+        Kept::Nothing
+    }
+
+    /// \brief Whether the volume takes a file of the largest size, tried by writing one.
+    pub fn has_room() -> bool {
+        const FILE_PROBE: &str = "probe.bin";
+        let written = fs::write(FILE_PROBE, &alloc::vec![0; FILE_MAX]);
+        warn_err(FILE_PROBE, absent_ok(fs::remove(FILE_PROBE)));
+        written.is_ok()
+    }
+
+    /// \brief The list of known conferences: the stored file, else the built-in one.
+    pub fn conferences() -> Vec<Conference> {
+        read_file(FILE_CONFERENCES, CONFERENCES_FILE_MAX)
+            .and_then(|b| conference::parse_list(&b))
+            .unwrap_or_else(conference::built_in)
+    }
+
+    /// \brief The conference the user selected, else the default one.
+    pub fn selected_conference() -> Conference {
+        prefs::read_blob(NVS_CONF, CONF_BLOB_MAX)
+            .ok()
+            .and_then(|b| Conference::from_json(&b))
+            .unwrap_or_default()
+    }
+
+    /// \brief The cached schedule when it is the one of `c`.
+    pub fn load_schedule_of(c: &Conference) -> Option<Schedule> {
+        load_schedule().filter(|s| s.source == c.tag())
+    }
+
+    pub fn save_conferences(file: &[u8]) {
+        warn_err(FILE_CONFERENCES, fs::write(FILE_CONFERENCES, file));
+    }
+
     /// \brief Bytes of all cache files.
     pub fn bytes() -> usize {
-        [FILE_INDEX, FILE_UIDS, FILE_INFO]
+        [FILE_INDEX, FILE_UIDS, FILE_INFO, FILE_CONFERENCES]
             .into_iter()
             .map(alloc::string::String::from)
             .chain((0..BUCKETS_MAX).map(bucket_name))
@@ -136,7 +211,7 @@ mod tests {
     use crate::schedule::model::ScheduleBuilder;
 
     fn schedule(uids: &[&str]) -> Schedule {
-        let mut b = ScheduleBuilder::new(2026);
+        let mut b = ScheduleBuilder::new(0);
         for (i, u) in uids.iter().enumerate() {
             b.add(
                 IcalEvent {
@@ -163,13 +238,18 @@ mod tests {
     #[test]
     fn largest_cache_fits_the_quota() {
         use crate::consts::{
-            quota_bytes, BUCKETS_MAX, BUCKET_MAX, FILES_QUOTA, INDEX_MAX_BYTES, INFO_MAX_BYTES,
-            UIDS_MAX_BYTES,
+            quota_bytes, BUCKETS_MAX, BUCKET_MAX, CONFERENCES_FILE_MAX, FILES_QUOTA,
+            INDEX_MAX_BYTES, INFO_MAX_BYTES, UIDS_MAX_BYTES,
         };
-        let files = [INDEX_MAX_BYTES, UIDS_MAX_BYTES, INFO_MAX_BYTES]
-            .map(quota_bytes)
-            .iter()
-            .sum::<usize>()
+        let files = [
+            INDEX_MAX_BYTES,
+            UIDS_MAX_BYTES,
+            INFO_MAX_BYTES,
+            CONFERENCES_FILE_MAX,
+        ]
+        .map(quota_bytes)
+        .iter()
+        .sum::<usize>()
             + BUCKETS_MAX * quota_bytes(BUCKET_MAX + TAG_LEN);
         assert!(files <= FILES_QUOTA, "{files}");
     }

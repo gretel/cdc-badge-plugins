@@ -6,8 +6,7 @@ use alloc::vec::Vec;
 
 use super::layout::*;
 use super::{day_time, hhmm, Cx, InfoState, CLOCK_UNSET, LINES_ALL};
-use crate::core::civil::{to_local, SECS_PER_DAY, SECS_PER_HOUR, SECS_PER_MIN};
-use crate::core::congress::Congress;
+use crate::core::civil::{SECS_PER_DAY, SECS_PER_HOUR, SECS_PER_MIN};
 use crate::gfx::icons::{weather_icon, weather_id, WEATHER_ICON_SIZE};
 use crate::gfx::paint::Painter;
 use crate::gfx::text::{prepare, truncate, width, wrap, Font};
@@ -26,55 +25,33 @@ pub fn weather_key(id: &str) -> String {
     alloc::format!("{WEATHER_KEY_PREFIX}{id}")
 }
 
-/// \brief Congress of the schedule, else of the local date.
-fn congress(cx: &Cx) -> Option<Congress> {
-    match (cx.data.schedule(), cx.now) {
-        (Some(s), _) => Some(Congress { year: s.year }),
-        (None, Some(now)) => {
-            let t = to_local(now, cx.offset_s);
-            Some(Congress::from_local_date(t.year, t.month))
-        }
-        (None, None) => None,
-    }
-}
-
 /// \brief Congress span and the countdown phase; `None` without clock.
 fn phase(cx: &Cx) -> Option<((i64, i64), Phase)> {
     let now = cx.now?;
-    let span = cx.data.span(cx.offset_s, congress(cx)?.year);
-    Some((span, countdown::phase(now, span, cx.offset_s)))
-}
-
-/// \brief Congress label, for example `40C3`; `None` without schedule and clock.
-pub(super) fn label(cx: &Cx) -> Option<String> {
-    congress(cx).map(|c| {
-        fill(
-            &cx.tr.tr("congress_label"),
-            &[("n", &c.number().to_string())],
-        )
-    })
+    let span = cx.data.span(cx.offset_s)?;
+    Some((span, countdown::phase(now, span, cx.zone())))
 }
 
 /// \brief Title context: congress label with the day or the days until the start.
 pub(super) fn header(cx: &Cx) -> String {
-    let label = label(cx).unwrap_or_default();
+    let label = cx.data.conference.name();
     match phase(cx).map(|(_, ph)| ph) {
         Some(Phase::Before { secs }) => fill(
             &cx.tr.tr("title_info_before"),
             &[
-                ("label", &label),
+                ("label", label),
                 ("d", &((secs + SECS_PER_DAY - 1) / SECS_PER_DAY).to_string()),
             ],
         ),
         Some(Phase::During { day, days, .. }) => fill(
             &cx.tr.tr("title_info_day"),
             &[
-                ("label", &label),
+                ("label", label),
                 ("day", &day.to_string()),
                 ("days", &days.to_string()),
             ],
         ),
-        _ => fill(&cx.tr.tr("title_info"), &[("label", &label)]),
+        _ => fill(&cx.tr.tr("title_info"), &[("label", label)]),
     }
 }
 
@@ -194,8 +171,8 @@ fn countdown_block(p: &mut dyn Painter, cx: &Cx) {
 
 /// \brief Local `HH:MM`, with the day label when not today.
 fn when(cx: &Cx, t: i64) -> String {
-    let today = cx.now.map(|n| query::day_of(n, cx.offset_s));
-    if today == Some(query::day_of(t, cx.offset_s)) {
+    let today = cx.now.map(|n| query::day_of(n, cx.zone()));
+    if today == Some(query::day_of(t, cx.zone())) {
         hhmm(cx, t)
     } else {
         day_time(cx, t)

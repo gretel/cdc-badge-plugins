@@ -625,9 +625,10 @@ fn open_settings() -> Result<()> {
 ///        selection; replace the list when it is not the plugin's top list.
 fn refresh_settings() -> Result<()> {
     let rows = settings_rows()?;
-    let updated = rows.iter().enumerate().try_for_each(|(i, (label, id, icon))| {
-        ui::update_list_item(i as u16, label, *id, *icon)
-    });
+    let updated = rows
+        .iter()
+        .enumerate()
+        .try_for_each(|(i, (label, id, icon))| ui::update_list_item(i as u16, label, *id, *icon));
     if updated.is_ok() {
         return Ok(());
     }

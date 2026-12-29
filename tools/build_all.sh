@@ -5,7 +5,9 @@
 # Output:  dist/<plugin_id>.wasm + dist/<plugin_id>.meta.json
 #          dist/<plugin_id>.lang.json (when a translation file is present)
 # Checks:  every staged manifest, that the module's initial linear memory
-#          fits its linear_memory_kb, and that sdk/plugin_template_rust builds.
+#          fits its linear_memory_kb, that it exports the host_api_level_min of
+#          its manifest and imports nothing newer, and that
+#          sdk/plugin_template_rust builds and passes the same checks.
 # Requires: rustup (installs the toolchain of rust-toolchain.toml), optional
 #          wasm-opt. Crate versions come from Cargo.lock (--locked).
 
@@ -43,6 +45,8 @@ sed -E "s#git = \"https://github.com/krim404/cdc-badge-plugins\"(, (tag|rev) = \
   "${REPO_ROOT}/sdk/plugin_template_rust/Cargo.toml" > "${TEMPLATE_DIR}/Cargo.toml"
 grep -q "path = \"${REPO_ROOT}/sdk/cdc-badge-plugin\"" "${TEMPLATE_DIR}/Cargo.toml"
 (cd "${TEMPLATE_DIR}" && cargo build --release --target wasm32-unknown-unknown --offline)
+python3 "${REPO_ROOT}/tools/validate_manifest.py" --wasm \
+  "${TEMPLATE_DIR}/target/wasm32-unknown-unknown/release/my_plugin.wasm" "${TEMPLATE_DIR}/meta.json"
 echo "built plugin_template_rust"
 
 WASM_OPT="$(command -v wasm-opt || true)"

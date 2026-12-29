@@ -1,16 +1,18 @@
 //! \file
 //! \brief Network sync of schedule and info: pure orchestration over a `Source`, plus the host entry point.
 
+use crate::conference::{parse_list, Conference};
 use crate::consts::{
-    DESC_MAX, EVENTS_MAX, EVENT_KINDS, FORECAST_SPAN_S, INFO_MAX_AGE_S, JSON_BODY_MAX,
-    MASTO_ID_MAX, POSTS_MAX, SCHEDULE_MAX_AGE_S,
+    CONFERENCES_FILE_MAX, CONFERENCES_MAX_AGE_S, CONFERENCES_URL, DESC_MAX, EVENTS_MAX,
+    FEED_OVERLAP, FEED_PART, FORECAST_SPAN_S, INFO_MAX_AGE_S, JSON_BODY_MAX, MASTO_ID_MAX,
+    POSTS_MAX, SCHEDULE_MAX_AGE_S,
 };
-use crate::core::civil::{civil_from_days, SECS_PER_DAY, SECS_PER_HOUR, SECS_PER_MIN};
-use crate::core::hash::{body_hash, fnv1a64, FNV_SEED};
+use crate::core::civil::{civil_from_days, Zone, SECS_PER_DAY, SECS_PER_HOUR, SECS_PER_MIN};
+use crate::core::hash::{fnv1a64, FNV_SEED};
 use crate::info::posts::{parse_statuses, split_account, Post};
 use crate::info::weather::{merge_forecast, parse_current, Weather};
 use crate::info::InfoCache;
-use crate::net::{Source, ERR_INCOMPLETE};
+use crate::net::{yield_now, Source, ERR_INCOMPLETE};
 use crate::schedule::ical::{IcalEvent, IcalParser};
 use crate::schedule::model::{event_key, Schedule, ScheduleBuilder, F_PERSONAL};
 use alloc::format;
@@ -20,7 +22,9 @@ use cdc_badge_plugin::Error;
 
 const HTTP_REQUEST_TIMEOUT: u16 = 408;
 const HTTP_TOO_MANY_REQUESTS: u16 = 429;
-const ICAL_HEADERS: [(&str, &str); 1] = [("Accept", "text/calendar")];
+const HTTP_PARTIAL_CONTENT: u16 = 206;
+const HTTP_RANGE_NOT_SATISFIABLE: u16 = 416;
+const ICAL_ACCEPT: (&str, &str) = ("Accept", "text/calendar");
 const JSON_HEADERS: [(&str, &str); 1] = [("Accept", "application/json")];
 const BRIGHTSKY: &str = "https://api.brightsky.dev";
 
@@ -31,12 +35,23 @@ pub enum SyncError {
     Http(u16),
     /// Connection failure, unusable response or invalid configuration.
     Network,
-    /// The body ended before the announced length or before the end of the feed, or exceeds the host's limit.
+    /// The body ended before the announced length or before the end of the feed, or the feed changed between two
+    /// parts.
     Incomplete,
-    /// No clock: the info sync needs it, the schedule sync without a remembered congress year.
-    NoYear,
-    /// Writing the cache failed.
+    /// The feed exceeds the host's limit and the server does not deliver it in parts.
+    TooLarge,
+    /// The address answers with something other than a calendar.
+    NotCalendar,
+    /// The calendar has no event with a time.
+    NoEvents,
+    /// No clock, which the info sync needs.
+    NoClock,
+    /// Writing a setting or the info cache failed.
     Storage,
+    /// There is no room to store the schedule; it stays in memory only.
+    NoRoom,
+    /// There is no room to store the descriptions.
+    NoRoomForDescriptions,
     /// The connection is too slow: a request ran out of time.
     Timeout,
     /// The schedule was saved without the events of a feed that failed.
@@ -48,6 +63,8 @@ pub enum SyncError {
 pub struct SyncPlan {
     pub schedule: bool,
     pub info: bool,
+    /// The list of known conferences.
+    pub conferences: bool,
 }
 
 /// \brief Refresh what is missing or older than its maximum age; a manual sync refreshes everything.
@@ -64,16 +81,25 @@ pub fn plan(
     SyncPlan {
         schedule: manual || stale(schedule_at, SCHEDULE_MAX_AGE_S),
         info: manual || stale(info_at, INFO_MAX_AGE_S),
+        conferences: false,
     }
 }
 
-/// \brief Stream `url` into `on_chunk`; only a 2xx body is delivered.
+/// \brief Whether the conference list may be requested again; `asked_at` is the last answered request.
+pub fn conferences_due(now: Option<i64>, asked_at: Option<i64>) -> bool {
+    match (now, asked_at) {
+        (Some(now), Some(at)) => !(0..CONFERENCES_MAX_AGE_S).contains(&(now - at)),
+        _ => true,
+    }
+}
+
+/// \brief Stream `url` into `on_chunk`; only a 2xx body is delivered, and its status returned.
 async fn stream(
     src: &mut impl Source,
     url: &str,
     headers: &[(&str, &str)],
     on_chunk: &mut dyn FnMut(&[u8]),
-) -> Result<(), SyncError> {
+) -> Result<u16, SyncError> {
     let status = src
         .stream(url, headers, &mut |c| {
             on_chunk(c);
@@ -81,9 +107,10 @@ async fn stream(
         })
         .await;
     match status {
-        Ok(status) if (200..300).contains(&status) => Ok(()),
+        Ok(status) if (200..300).contains(&status) => Ok(status),
         Ok(status) => Err(SyncError::Http(status)),
-        Err(Error::Other(ERR_INCOMPLETE) | Error::NoMemory) => Err(SyncError::Incomplete),
+        Err(Error::Other(ERR_INCOMPLETE)) => Err(SyncError::Incomplete),
+        Err(Error::NoMemory) => Err(SyncError::TooLarge),
         Err(Error::Timeout) => Err(SyncError::Timeout),
         Err(_) => Err(SyncError::Network),
     }
@@ -92,56 +119,135 @@ async fn stream(
 /// \brief Everything `run_schedule` needs besides the source.
 #[derive(Debug, Clone)]
 pub struct ScheduleInput {
-    pub year: i32,
-    /// With `{kind}` in it, one feed per entry of `EVENT_KINDS`.
-    pub public_url: String,
+    /// `Conference::tag` of the conference.
+    pub source: u64,
+    pub zone: Zone,
+    /// Feeds of the conference, the main programme first.
+    pub feeds: Vec<String>,
+    /// Flags every event of `feeds` gets.
+    pub flags: u8,
     pub hub_fav_url: Option<String>,
     pub extra_url: Option<String>,
-    /// Hash of the complete schedule cached for `year`, else 0.
-    pub prev_hash: u64,
-    /// Events of the partial schedule cached for `year`, else 0.
-    pub prev_partial_events: usize,
+    pub prev: Previous,
 }
 
-/// \brief `prev_hash` and `prev_partial_events` for the `cached` schedule.
-pub fn previous(cached: Option<&Schedule>, year: i32) -> (u64, usize) {
-    match cached.filter(|s| s.year == year) {
-        Some(s) if s.partial => (0, s.events.len()),
-        Some(s) => (s.src_hash, 0),
-        None => (0, 0),
+/// \brief What the cache holds for the conference that is synced.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Previous {
+    /// Hash of a complete schedule, else 0.
+    pub hash: u64,
+    /// Events of a partial schedule, else 0.
+    pub partial_events: usize,
+}
+
+impl Previous {
+    pub fn of(cached: Option<&Schedule>) -> Self {
+        match cached {
+            Some(s) if s.partial => Self {
+                hash: 0,
+                partial_events: s.events.len(),
+            },
+            Some(s) => Self {
+                hash: s.src_hash,
+                partial_events: 0,
+            },
+            None => Self::default(),
+        }
     }
 }
 
 /// \brief Result of a schedule sync.
 #[derive(Debug)]
 pub enum ScheduleOutcome {
-    Unchanged,
-    Updated(Schedule, Vec<Vec<u8>>),
+    /// The schedule and its description buckets; `changed` tells whether the cache holds another one.
+    Loaded {
+        schedule: Schedule,
+        buckets: Vec<Vec<u8>>,
+        changed: bool,
+    },
     Failed(SyncError),
 }
 
-/// \brief Parse the feed at `url` into `on_event`; the URL and the raw body bytes go into `hash`.
+/// \brief Checks that a part of a feed starts with the bytes the part before ended with.
+#[derive(Default)]
+struct Joint {
+    /// Last bytes of the part before, at most `FEED_OVERLAP`.
+    tail: Vec<u8>,
+    checked: usize,
+    changed: bool,
+}
+
+impl Joint {
+    /// \brief The bytes of `chunk` that follow the repeated ones; none once a difference was seen.
+    fn new_bytes<'a>(&mut self, chunk: &'a [u8]) -> &'a [u8] {
+        let old = &self.tail[self.checked..];
+        let n = old.len().min(chunk.len());
+        self.changed |= old[..n] != chunk[..n];
+        self.checked += n;
+        if self.changed {
+            &[]
+        } else {
+            &chunk[n..]
+        }
+    }
+
+    /// \brief Remember the last bytes of what was read.
+    fn keep(&mut self, chunk: &[u8]) {
+        let from = chunk.len().saturating_sub(FEED_OVERLAP);
+        self.tail.extend_from_slice(&chunk[from..]);
+        let excess = self.tail.len().saturating_sub(FEED_OVERLAP);
+        self.tail.drain(..excess);
+    }
+}
+
+/// \brief Parse the feed at `url` into `on_event`; the URL and the lines that are read go into `hash`. A server that
+///        supports ranges delivers it in parts of `FEED_PART`, any other one whole.
+/// \return The UTC offset of the time zone the calendar defines.
 async fn read_feed(
     src: &mut impl Source,
     url: &str,
-    offset_s: i32,
+    zone: Zone,
     hash: &mut u64,
     on_event: &mut dyn FnMut(IcalEvent),
-) -> Result<(), SyncError> {
-    *hash = fnv1a64(*hash, url.as_bytes());
-    let mut parser = IcalParser::new(DESC_MAX, offset_s);
-    stream(src, url, &ICAL_HEADERS, &mut |c| {
-        *hash = body_hash(*hash, c);
-        parser.feed(c, &mut *on_event);
-    })
-    .await?;
+) -> Result<Option<i32>, SyncError> {
+    let mut parser = IcalParser::new(DESC_MAX, zone, fnv1a64(*hash, url.as_bytes()));
+    let mut tail = Vec::new();
+    let mut from = 0;
+    let read = loop {
+        let mut joint = Joint {
+            tail: core::mem::take(&mut tail),
+            ..Joint::default()
+        };
+        let mut next = Joint::default();
+        let mut got = 0;
+        let range = format!("bytes={from}-{}", from + FEED_PART - 1);
+        let headers = [ICAL_ACCEPT, ("Range", range.as_str())];
+        let status = stream(src, url, &headers, &mut |c| {
+            got += c.len();
+            next.keep(c);
+            parser.feed(joint.new_bytes(c), &mut *on_event);
+        })
+        .await;
+        match status {
+            Err(SyncError::Http(HTTP_RANGE_NOT_SATISFIABLE)) if from > 0 => break Ok(()),
+            Err(e) => break Err(e),
+            Ok(_) if joint.changed => break Err(SyncError::Incomplete),
+            Ok(HTTP_PARTIAL_CONTENT) if got == FEED_PART => {
+                from += FEED_PART - FEED_OVERLAP;
+                tail = next.tail;
+            }
+            Ok(_) => break Ok(()),
+        }
+    };
     parser.finish(on_event);
+    *hash = parser.hash();
+    read?;
     if parser.complete() {
-        Ok(())
+        Ok(parser.offset_s())
     } else if parser.calendar_seen() {
         Err(SyncError::Incomplete)
     } else {
-        Err(SyncError::Network)
+        Err(SyncError::NotCalendar)
     }
 }
 
@@ -158,7 +264,7 @@ fn transient_status(status: u16) -> bool {
 async fn read_optional(
     src: &mut impl Source,
     url: Option<&str>,
-    offset_s: i32,
+    zone: Zone,
     hash: &mut u64,
     (has_cache, strict): (bool, bool),
     failed: &mut Option<SyncError>,
@@ -168,8 +274,8 @@ async fn read_optional(
         return Ok(false);
     };
     let start = *hash;
-    match read_feed(src, url, offset_s, hash, on_event).await {
-        Ok(()) => Ok(true),
+    match read_feed(src, url, zone, hash, on_event).await {
+        Ok(_) => Ok(true),
         Err(SyncError::Http(status)) if !transient_status(status) && !(strict && has_cache) => {
             *hash = fnv1a64(start, url.as_bytes());
             Ok(false)
@@ -183,59 +289,50 @@ async fn read_optional(
     }
 }
 
-/// \brief The feeds of a public URL: one per event kind when it contains `{kind}`, else the URL itself.
-fn public_feeds(url: &str) -> Vec<String> {
-    const KIND: &str = "{kind}";
-    if !url.contains(KIND) {
-        return Vec::from([String::from(url)]);
-    }
-    EVENT_KINDS.iter().map(|k| url.replace(KIND, k)).collect()
-}
-
-/// \brief Fetch the public feeds, the hub favorites feed and the extra feed and build the schedule.
+/// \brief Fetch the feeds of the conference, the hub favorites feed and the extra feed and build the schedule.
 ///
-/// Every feed is parsed while it streams. `Unchanged` when the hash over year, offset and all
-/// feeds (each prefixed by its URL) equals `prev_hash`. At most `EVENTS_MAX` hub favorites are kept. A skipped
-/// extra feed whose events already displaced public events fails the sync with `Incomplete`.
+/// Every feed is parsed while it streams. The schedule counts as unchanged when the hash over conference, zone and
+/// all feeds (each prefixed by its URL) equals the previous one. At most `EVENTS_MAX` hub favorites are kept. A
+/// skipped extra feed whose events already displaced public events fails the sync with `Incomplete`.
 ///
-/// Without a complete cache a failed feed leaves a partial schedule of everything received; public feeds after a
-/// lost connection are not requested. A partial schedule with fewer events than the cached one fails the sync.
-pub async fn run_schedule(
-    src: &mut impl Source,
-    input: &ScheduleInput,
-    offset_s: i32,
-) -> ScheduleOutcome {
-    let mut hash = fnv1a64(FNV_SEED, &input.year.to_le_bytes());
-    hash = fnv1a64(hash, &offset_s.to_le_bytes());
-    let mut builder = ScheduleBuilder::new(input.year);
+/// Without a complete cache a failed feed leaves a partial schedule of everything received; feeds after a lost
+/// connection are not requested. A partial schedule with fewer events than the cached one fails the sync.
+pub async fn run_schedule(src: &mut impl Source, input: &ScheduleInput) -> ScheduleOutcome {
+    let zone = input.zone;
+    let mut hash = fnv1a64(FNV_SEED, &input.source.to_le_bytes());
+    hash = fnv1a64(hash, &zone.offset_s.to_le_bytes());
+    hash = fnv1a64(hash, &[zone.cutoff_h]);
+    let mut builder = ScheduleBuilder::new(input.source);
     let mut count = 0usize;
-    let has_cache = input.prev_hash != 0;
+    let has_cache = input.prev.hash != 0;
     let mut failed = None;
-    for url in public_feeds(&input.public_url) {
-        let public = read_feed(src, &url, offset_s, &mut hash, &mut |e| {
+    let mut calendar_offset_s = None;
+    for url in &input.feeds {
+        let feed = read_feed(src, url, zone, &mut hash, &mut |e| {
             count += 1;
-            builder.add(e, 0);
+            builder.add(e, input.flags);
         })
         .await;
-        if let Err(e) = public {
-            if has_cache {
-                return ScheduleOutcome::Failed(e);
-            }
-            failed = failed.or(Some(e));
-            if e == SyncError::Network {
-                break;
+        match feed {
+            Ok(offset_s) => calendar_offset_s = calendar_offset_s.or(offset_s),
+            Err(e) if has_cache => return ScheduleOutcome::Failed(e),
+            Err(e) => {
+                failed = failed.or(Some(e));
+                if e == SyncError::Network {
+                    break;
+                }
             }
         }
     }
     if count == 0 {
-        return ScheduleOutcome::Failed(failed.unwrap_or(SyncError::Network));
+        return ScheduleOutcome::Failed(failed.unwrap_or(SyncError::NoEvents));
     }
     let mut fav_keys = Vec::new();
     let favs = input.hub_fav_url.as_deref();
     match read_optional(
         src,
         favs,
-        offset_s,
+        zone,
         &mut hash,
         (has_cache, false),
         &mut failed,
@@ -256,7 +353,7 @@ pub async fn run_schedule(
     match read_optional(
         src,
         extra,
-        offset_s,
+        zone,
         &mut hash,
         (has_cache, true),
         &mut failed,
@@ -273,18 +370,37 @@ pub async fn run_schedule(
         }
         Err(e) => return ScheduleOutcome::Failed(e),
     }
-    if hash == input.prev_hash {
-        return ScheduleOutcome::Unchanged;
-    }
+    yield_now().await;
     builder.mark_hub_favorites(&fav_keys);
+    builder.prune();
+    yield_now().await;
     let (mut schedule, buckets) = builder.finish(hash);
+    schedule.offset_s = calendar_offset_s;
     if let Some(e) = failed {
-        if schedule.events.len() < input.prev_partial_events {
+        if schedule.events.len() < input.prev.partial_events {
             return ScheduleOutcome::Failed(e);
         }
         schedule.partial = true;
     }
-    ScheduleOutcome::Updated(schedule, buckets)
+    ScheduleOutcome::Loaded {
+        schedule,
+        buckets,
+        changed: hash != input.prev.hash,
+    }
+}
+
+/// \brief Load the list of known conferences.
+/// \return The file and its entries; `None` when the server has no usable list.
+pub async fn fetch_conferences(
+    src: &mut impl Source,
+) -> Result<Option<(Vec<u8>, Vec<Conference>)>, SyncError> {
+    let body = match fetch_body(src, CONFERENCES_URL, CONFERENCES_FILE_MAX + 1).await {
+        Err(SyncError::Http(_)) => return Ok(None),
+        body => body?,
+    };
+    Ok(parse_list(&body)
+        .filter(|_| body.len() <= CONFERENCES_FILE_MAX)
+        .map(|list| (body, list)))
 }
 
 /// \brief Everything `run_info` needs besides the source.
@@ -320,11 +436,11 @@ fn valid_masto_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MASTO_ID_MAX && id.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// \brief Body of a 2xx response, cut at `JSON_BODY_MAX`.
-async fn fetch_body(src: &mut impl Source, url: &str) -> Result<Vec<u8>, SyncError> {
+/// \brief Body of a 2xx response, cut at `max` bytes.
+async fn fetch_body(src: &mut impl Source, url: &str, max: usize) -> Result<Vec<u8>, SyncError> {
     let mut body = Vec::new();
     stream(src, url, &JSON_HEADERS, &mut |c| {
-        let room = JSON_BODY_MAX.saturating_sub(body.len());
+        let room = max.saturating_sub(body.len());
         body.extend_from_slice(&c[..c.len().min(room)]);
     })
     .await?;
@@ -336,14 +452,19 @@ async fn fetch_weather(src: &mut impl Source, i: &InfoInput) -> Result<Weather, 
         return Err(SyncError::Network);
     }
     let pos = format!("lat={}&lon={}", i.lat, i.lon);
-    let body = fetch_body(src, &format!("{BRIGHTSKY}/current_weather?{pos}")).await?;
+    let body = fetch_body(
+        src,
+        &format!("{BRIGHTSKY}/current_weather?{pos}"),
+        JSON_BODY_MAX,
+    )
+    .await?;
     let mut weather = parse_current(&body).ok_or(SyncError::Network)?;
     let url = format!(
         "{BRIGHTSKY}/weather?{pos}&date={}&last_date={}",
         iso_utc(i.now),
         iso_utc(i.now + FORECAST_SPAN_S)
     );
-    if let Ok(body) = fetch_body(src, &url).await {
+    if let Ok(body) = fetch_body(src, &url, JSON_BODY_MAX).await {
         merge_forecast(&mut weather, &body);
     }
     Ok(weather)
@@ -372,6 +493,7 @@ async fn fetch_posts(
         let body = fetch_body(
             src,
             &format!("https://{host}/api/v1/accounts/lookup?acct={user}"),
+            JSON_BODY_MAX,
         )
         .await?;
         *id = Some(parse_account_id(&body).ok_or(SyncError::Network)?);
@@ -382,7 +504,7 @@ async fn fetch_posts(
     let url = format!(
         "https://{host}/api/v1/accounts/{account_id}/statuses?limit={POSTS_MAX}&exclude_replies=true&exclude_reblogs=true"
     );
-    match fetch_body(src, &url).await {
+    match fetch_body(src, &url, JSON_BODY_MAX).await {
         Ok(body) => Ok(parse_statuses(&body)),
         Err(e) => {
             if e == SyncError::Http(404) {
@@ -430,17 +552,31 @@ pub fn carry_over(info: &mut InfoCache, prev: &InfoCache, same_account: bool) {
     }
 }
 
+/// \brief Schedule a sync leaves in memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loaded {
+    pub schedule: Schedule,
+    /// Description buckets the volume had no room for.
+    pub buckets: Vec<Vec<u8>>,
+}
+
 /// \brief Outcome of `sync_now` and `adjust_alarms`; a section is `None` when the plan did not ask for it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncReport {
-    /// `Ok(true)` when the cached schedule was replaced.
+    /// `Ok(true)` when the schedule was replaced.
     pub schedule: Option<Result<bool, SyncError>>,
+    /// The schedule of a successful sync.
+    pub loaded: Option<Loaded>,
+    /// The list of known conferences, when it was loaded.
+    pub conferences: Option<Vec<Conference>>,
+    /// The synced conference with its new address, when the list changed it.
+    pub moved: Option<Conference>,
     pub info: Option<Result<(), SyncError>>,
-    /// The cached schedule was replaced by a partial one.
+    /// The schedule was replaced by a partial one.
     pub schedule_partial: bool,
     pub alarms_moved: u16,
     pub alarms_removed: u16,
-    /// Storage failure after the schedule itself was saved (timestamp or alarm book).
+    /// Failure to store the schedule, its timestamp or the alarm book.
     pub schedule_warning: Option<SyncError>,
 }
 
@@ -449,43 +585,39 @@ mod host {
     use super::*;
     use crate::cache;
     use crate::consts::{
-        DEFAULT_LAT, DEFAULT_LON, DEFAULT_MASTO, DEFAULT_SRC_PUB, NVS_ALARMS, NVS_LAT, NVS_LON,
-        NVS_MASTO, NVS_MASTO_FOR, NVS_SCHED_AT, NVS_SRC_PUB, NVS_YEAR, RMEM_EXTRA, RMEM_HUBFAV,
+        DEFAULT_LAT, DEFAULT_LON, DEFAULT_MASTO, NVS_CONF, NVS_CONF_AT, NVS_LAT, NVS_LON,
+        NVS_MASTO, NVS_MASTO_FOR, NVS_NO_ROOM, NVS_SCHED_AT, RMEM_EXTRA, RMEM_HUBFAV,
     };
-    use crate::core::congress::Congress;
     use crate::i18n::Tr;
     use crate::mine::alarms::{after_sync, AlarmBook};
     use crate::mine::alarms_host::apply;
     use crate::net::fetch::HttpSource;
-    use crate::net::yield_now;
     use crate::prefs::{self, rmem_text, setting};
+    use crate::schedule::model::F_OFFICIAL;
     use alloc::rc::Rc;
     use cdc_badge_plugin::{nvs, time, wifi};
-    use core::cell::Cell;
+    use core::cell::{Cell, RefCell};
 
-    /// \brief Congress year from the clock, else the remembered one.
-    fn congress_year() -> Result<i32, SyncError> {
-        let Some(t) = time::local_time().ok().filter(|_| time::is_time_set()) else {
-            return prefs::get_u32(NVS_YEAR)
-                .and_then(|y| i32::try_from(y).ok())
-                .ok_or(SyncError::NoYear);
-        };
-        let year = Congress::from_local_date(i32::from(t.year), t.month).year;
-        let stored = u32::try_from(year).map_err(|_| SyncError::NoYear)?;
-        nvs::set_u32(NVS_YEAR, stored).map_err(|_| SyncError::Storage)?;
-        Ok(year)
+    /// \brief What a sync works on.
+    pub struct SyncJobInput {
+        pub plan: SyncPlan,
+        pub conference: Conference,
+        pub main_only: bool,
+        pub prev: Previous,
+        pub wifi_timeout_ms: u32,
     }
 
-    /// \brief Move or remove the alarms of `book` to match `schedule` after a schedule sync and store the book.
+    /// \brief Move or remove the alarms of `book` to match `schedule` after a schedule sync and store the book under
+    ///        `key`. With `keep_missing` an alarm outlives an event that was not loaded.
     pub fn adjust_alarms(
-        book: &mut AlarmBook,
+        (key, book): (&str, &mut AlarmBook),
         schedule: &Schedule,
-        now: i64,
+        keep_missing: bool,
         (tr, offset_s): (&dyn Tr, i32),
         report: &mut SyncReport,
     ) -> Result<(), SyncError> {
         let before = book.to_blob();
-        let changes = after_sync(book, schedule, now);
+        let changes = after_sync(book, schedule, keep_missing, time::unix_time());
         let (moved, removed) = apply(book, &changes, schedule, tr, offset_s);
         report.alarms_moved = moved;
         report.alarms_removed = removed;
@@ -493,48 +625,109 @@ mod host {
         if after == before {
             return Ok(());
         }
-        nvs::set_blob(NVS_ALARMS, &after).map_err(|_| SyncError::Storage)
+        nvs::set_blob(key, &after).map_err(|_| SyncError::Storage)
+    }
+
+    /// \brief Store a changed schedule; what finds no room stays in the returned buckets.
+    async fn store(
+        s: &Schedule,
+        buckets: Vec<Vec<u8>>,
+        report: &mut SyncReport,
+    ) -> Result<Vec<Vec<u8>>, SyncError> {
+        if s.partial {
+            prefs::erase(NVS_SCHED_AT).map_err(|_| SyncError::Storage)?;
+        }
+        let kept = cache::save_schedule(s, &buckets).await;
+        report.schedule_warning = match kept {
+            cache::Kept::All => None,
+            cache::Kept::WithoutDescriptions => Some(SyncError::NoRoomForDescriptions),
+            cache::Kept::Nothing => Some(SyncError::NoRoom),
+        };
+        match kept {
+            cache::Kept::Nothing => nvs::set_u32(NVS_NO_ROOM, 1),
+            _ => prefs::erase(NVS_NO_ROOM),
+        }
+        .map_err(|_| SyncError::Storage)?;
+        Ok(match kept {
+            cache::Kept::All => Vec::new(),
+            _ => buckets,
+        })
     }
 
     async fn sync_schedule(
         src: &mut HttpSource,
-        offset_s: i32,
+        input: &SyncJobInput,
         report: &mut SyncReport,
     ) -> Result<bool, SyncError> {
-        let year = congress_year()?;
-        let (prev_hash, prev_partial_events) = previous(cache::load_index().as_ref(), year);
-        let input = ScheduleInput {
-            year,
-            public_url: Congress { year }.fill(&setting(NVS_SRC_PUB, DEFAULT_SRC_PUB)),
-            hub_fav_url: rmem_text(RMEM_HUBFAV),
-            extra_url: rmem_text(RMEM_EXTRA),
-            prev_hash,
-            prev_partial_events,
+        let conference = &input.conference;
+        let congress = conference.is_congress();
+        let schedule_input = ScheduleInput {
+            source: conference.tag(),
+            zone: conference.zone(None, time::timezone_offset()),
+            feeds: conference.feeds(input.main_only),
+            flags: if congress { 0 } else { F_OFFICIAL },
+            hub_fav_url: rmem_text(RMEM_HUBFAV).filter(|_| congress),
+            extra_url: rmem_text(RMEM_EXTRA).filter(|_| congress),
+            prev: input.prev,
         };
-        let replaced = match run_schedule(src, &input, offset_s).await {
+        let (schedule, buckets, changed) = match run_schedule(src, &schedule_input).await {
             ScheduleOutcome::Failed(e) => return Err(e),
-            ScheduleOutcome::Unchanged => false,
-            ScheduleOutcome::Updated(s, buckets) => {
-                yield_now().await;
-                if s.partial {
-                    prefs::erase(NVS_SCHED_AT).map_err(|_| SyncError::Storage)?;
-                }
-                cache::save_schedule(&s, &buckets).map_err(|_| SyncError::Storage)?;
-                report.schedule_partial = s.partial;
-                true
-            }
+            ScheduleOutcome::Loaded {
+                schedule,
+                buckets,
+                changed,
+            } => (schedule, buckets, changed),
         };
-        if !report.schedule_partial && time::is_time_set() {
-            report.schedule_warning = cache::set_schedule_at(time::unix_time())
+        let buckets = if changed {
+            store(&schedule, buckets, report).await?
+        } else {
+            Vec::new()
+        };
+        report.schedule_partial = schedule.partial;
+        let stored = report.schedule_warning != Some(SyncError::NoRoom);
+        if stored && !schedule.partial && time::is_time_set() {
+            let warning = cache::set_schedule_at(time::unix_time())
                 .err()
                 .map(|_| SyncError::Storage);
+            report.schedule_warning = report.schedule_warning.or(warning);
         }
-        Ok(replaced)
+        report.loaded = Some(Loaded { schedule, buckets });
+        Ok(changed)
+    }
+
+    /// \brief Load and store the conference list and take over what it changes about `conference`. Without an
+    ///        answer the stored list stays; that is no error.
+    async fn sync_conferences(
+        src: &mut HttpSource,
+        conference: &Conference,
+        report: &mut SyncReport,
+    ) {
+        let Ok(list) = fetch_conferences(src).await else {
+            return;
+        };
+        if let Ok(now) = u32::try_from(time::unix_time()) {
+            if time::is_time_set() {
+                prefs::warn_err(NVS_CONF_AT, nvs::set_u32(NVS_CONF_AT, now));
+            }
+        }
+        let Some((file, list)) = list else {
+            return;
+        };
+        cache::save_conferences(&file);
+        if let Some(new) = list.iter().find(|c| conference.same_as(c)) {
+            if new != conference {
+                prefs::warn_err(NVS_CONF, nvs::set_blob(NVS_CONF, &new.to_json()));
+                if new.url() != conference.url() {
+                    report.moved = Some(new.clone());
+                }
+            }
+        }
+        report.conferences = Some(list);
     }
 
     async fn sync_info(src: &mut HttpSource) -> Result<(), SyncError> {
         if !time::is_time_set() {
-            return Err(SyncError::NoYear);
+            return Err(SyncError::NoClock);
         }
         let prev = cache::load_info();
         let account = setting(NVS_MASTO, DEFAULT_MASTO);
@@ -562,27 +755,41 @@ mod host {
         .map_err(|_| SyncError::Storage)
     }
 
-    /// \brief Run the planned syncs over one WiFi session and save what they fetched; `received` counts the
-    ///        response body bytes. The alarms are left to `adjust_alarms`. Every request runs in steps of its own:
+    /// \brief Progress a running sync shares with its owner.
+    #[derive(Default)]
+    pub struct Progress {
+        /// Response body bytes received so far.
+        pub received: Rc<Cell<usize>>,
+        /// Report of the schedule while the rest of the sync still runs.
+        pub schedule: RefCell<Option<SyncReport>>,
+    }
+
+    /// \brief Run the planned syncs over one WiFi session, the schedule first, and save what they fetched. When more
+    ///        follows the schedule, its report goes to `progress` at once. The alarms are left to `adjust_alarms`. Every request runs in steps of its own:
     ///        drive the future with `net::step` and drop it to cancel the sync.
-    pub async fn sync_now(
-        plan: SyncPlan,
-        offset_s: i32,
-        wifi_timeout_ms: u32,
-        received: Rc<Cell<usize>>,
-    ) -> SyncReport {
+    pub async fn sync_now(input: SyncJobInput, progress: Rc<Progress>) -> SyncReport {
         let mut report = SyncReport::default();
-        if !plan.schedule && !plan.info {
+        let plan = input.plan;
+        if !plan.schedule && !plan.info && !plan.conferences {
             return report;
         }
-        let Ok(_wifi) = wifi::Hold::request(wifi_timeout_ms) else {
+        let Ok(_wifi) = wifi::Hold::request(input.wifi_timeout_ms) else {
             report.schedule = plan.schedule.then_some(Err(SyncError::Network));
             report.info = plan.info.then_some(Err(SyncError::Network));
             return report;
         };
-        let mut src = HttpSource { received };
+        let mut src = HttpSource {
+            received: progress.received.clone(),
+        };
         if plan.schedule {
-            report.schedule = Some(sync_schedule(&mut src, offset_s, &mut report).await);
+            report.schedule = Some(sync_schedule(&mut src, &input, &mut report).await);
+            if plan.info || plan.conferences {
+                *progress.schedule.borrow_mut() = Some(core::mem::take(&mut report));
+                yield_now().await;
+            }
+        }
+        if plan.conferences {
+            sync_conferences(&mut src, &input.conference, &mut report).await;
         }
         if plan.info {
             report.info = Some(sync_info(&mut src).await);
@@ -592,12 +799,13 @@ mod host {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use host::{adjust_alarms, sync_now};
+pub use host::{adjust_alarms, sync_now, Progress, SyncJobInput};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::consts::{DEFAULT_SRC_PUB, INFO_MAX_AGE_S, SCHEDULE_MAX_AGE_S};
+    use crate::conference::Conference;
+    use crate::consts::{INFO_MAX_AGE_S, SCHEDULE_MAX_AGE_S};
     use crate::net::{step, yield_now, Source};
     use crate::schedule::model::{F_HUB_FAV, F_PERSONAL};
     use alloc::string::{String, ToString};
@@ -606,6 +814,10 @@ mod tests {
     use cdc_badge_plugin::{Error, Result};
 
     const CHUNK: usize = 700;
+    const ZONE: Zone = Zone {
+        offset_s: 3600,
+        cutoff_h: 6,
+    };
     const NOW: i64 = 1_798_466_280;
 
     fn feed(n: usize, uid_prefix: &str) -> String {
@@ -622,6 +834,8 @@ mod tests {
 
     enum Reply {
         Body(String),
+        /// Served in the requested ranges; a later part comes from the second body.
+        Ranged(String, String),
         Status(u16),
         Fail,
         DropAfter(String, usize),
@@ -692,8 +906,12 @@ mod tests {
         }
     }
 
-    fn run_schedule(src: &mut Fake, input: &ScheduleInput, offset_s: i32) -> ScheduleOutcome {
-        block_on(super::run_schedule(src, input, offset_s))
+    fn run_schedule(src: &mut Fake, input: &ScheduleInput) -> ScheduleOutcome {
+        block_on(super::run_schedule(src, input))
+    }
+
+    fn unchanged(o: &ScheduleOutcome) -> bool {
+        matches!(o, ScheduleOutcome::Loaded { changed: false, .. })
     }
 
     fn run_info(src: &mut Fake, input: &InfoInput) -> core::result::Result<InfoCache, SyncError> {
@@ -704,7 +922,7 @@ mod tests {
         async fn stream(
             &mut self,
             url: &str,
-            _headers: &[(&str, &str)],
+            headers: &[(&str, &str)],
             on_chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
         ) -> Result<u16> {
             self.requested.push(url.to_string());
@@ -712,7 +930,21 @@ mod tests {
                 return Ok(404);
             };
             match r {
-                Reply::Body(b) if b.len() > BODY_MAX => Err(Error::NoMemory),
+                Reply::Ranged(first, later) => {
+                    let range = headers.iter().find(|(k, _)| *k == "Range").unwrap().1;
+                    let (from, to) = range["bytes=".len()..].split_once('-').unwrap();
+                    let (from, to): (usize, usize) = (from.parse().unwrap(), to.parse().unwrap());
+                    let body = if from == 0 { first } else { later };
+                    if from >= body.len() {
+                        return Ok(416);
+                    }
+                    let part = &body[from..body.len().min(to + 1)];
+                    pieces(part, usize::MAX, on_chunk).await.map(|()| 206)
+                }
+                Reply::Body(b) if b.len() > BODY_MAX => {
+                    pieces(b, BODY_MAX, on_chunk).await?;
+                    Err(Error::NoMemory)
+                }
                 Reply::Body(b) => pieces(b, usize::MAX, on_chunk).await.map(|()| 200),
                 Reply::Status(s) => Ok(*s),
                 Reply::Fail => Err(Error::Generic),
@@ -732,12 +964,16 @@ mod tests {
 
     fn input(prev_hash: u64) -> ScheduleInput {
         ScheduleInput {
-            year: 2026,
-            public_url: "https://x/pub".into(),
+            source: 7,
+            zone: ZONE,
+            feeds: vec!["https://x/pub".into()],
+            flags: 0,
             hub_fav_url: None,
             extra_url: None,
-            prev_hash,
-            prev_partial_events: 0,
+            prev: Previous {
+                hash: prev_hash,
+                partial_events: 0,
+            },
         }
     }
 
@@ -761,17 +997,14 @@ mod tests {
     #[test]
     fn updated_then_unchanged() {
         let mut f = Fake::ok(feed(40, "a"));
-        let h = match run_schedule(&mut f, &input(0), 3600) {
-            ScheduleOutcome::Updated(s, _) => {
+        let h = match run_schedule(&mut f, &input(0)) {
+            ScheduleOutcome::Loaded { schedule: s, .. } => {
                 assert_eq!(s.events.len(), 40);
                 s.src_hash
             }
             _ => panic!(),
         };
-        assert!(matches!(
-            run_schedule(&mut f, &input(h), 3600),
-            ScheduleOutcome::Unchanged
-        ));
+        assert!(unchanged(&run_schedule(&mut f, &input(h))));
     }
 
     /// \brief The hub: the whole feed exceeds the host's body limit, every kind on its own fits.
@@ -788,15 +1021,15 @@ mod tests {
 
     fn default_input() -> ScheduleInput {
         ScheduleInput {
-            public_url: DEFAULT_SRC_PUB.into(),
+            feeds: Conference::default().feeds(false),
             ..input(0)
         }
     }
 
     #[test]
     fn default_source_loads_a_hub_feed_above_the_body_limit() {
-        match run_schedule(&mut large_hub(), &default_input(), 3600) {
-            ScheduleOutcome::Updated(s, _) => assert_eq!(s.events.len(), 12),
+        match run_schedule(&mut large_hub(), &default_input()) {
+            ScheduleOutcome::Loaded { schedule: s, .. } => assert_eq!(s.events.len(), 12),
             other => panic!("{other:?}"),
         }
     }
@@ -805,7 +1038,7 @@ mod tests {
     fn one_failed_kind_keeps_a_complete_cache() {
         let mut hub = large_hub().with("kind=sos", Reply::Status(503));
         assert!(matches!(
-            run_schedule(&mut hub, &cached_input(1), 3600),
+            run_schedule(&mut hub, &cached_input(1)),
             ScheduleOutcome::Failed(SyncError::Http(503))
         ));
         assert!(!hub.requested("kind=lightning"));
@@ -813,7 +1046,10 @@ mod tests {
 
     fn cached_input(prev_hash: u64) -> ScheduleInput {
         ScheduleInput {
-            prev_hash,
+            prev: Previous {
+                hash: prev_hash,
+                partial_events: 0,
+            },
             ..default_input()
         }
     }
@@ -826,8 +1062,8 @@ mod tests {
     }
 
     fn updated(hub: &mut Fake, input: &ScheduleInput) -> Schedule {
-        match run_schedule(hub, input, 3600) {
-            ScheduleOutcome::Updated(s, _) => s,
+        match run_schedule(hub, input) {
+            ScheduleOutcome::Loaded { schedule: s, .. } => s,
             other => panic!("{other:?}"),
         }
     }
@@ -843,7 +1079,7 @@ mod tests {
     #[test]
     fn partial_schedule_never_replaces_a_complete_one() {
         assert!(matches!(
-            run_schedule(&mut slow_hub(), &cached_input(1), 3600),
+            run_schedule(&mut slow_hub(), &cached_input(1)),
             ScheduleOutcome::Failed(SyncError::Timeout)
         ));
     }
@@ -852,23 +1088,31 @@ mod tests {
     fn partial_schedule_is_replaced_by_a_complete_or_larger_one() {
         let first = updated(&mut slow_hub(), &default_input());
         let after = |events: usize| ScheduleInput {
-            prev_partial_events: events,
+            prev: Previous {
+                hash: 0,
+                partial_events: events,
+            },
             ..default_input()
         };
-        assert_eq!(previous(Some(&first), 2026), (0, 10));
+        assert_eq!(
+            Previous::of(Some(&first)),
+            Previous {
+                hash: 0,
+                partial_events: 10
+            }
+        );
         assert!(updated(&mut slow_hub(), &after(10)).partial);
         assert!(matches!(
-            run_schedule(&mut slow_hub(), &after(11), 3600),
+            run_schedule(&mut slow_hub(), &after(11)),
             ScheduleOutcome::Failed(SyncError::Timeout)
         ));
         let full = updated(&mut large_hub(), &after(10));
         assert!(!full.partial);
-        assert_eq!(previous(Some(&full), 2026), (full.src_hash, 0));
-        assert_eq!(previous(Some(&full), 2027), (0, 0));
-        assert!(matches!(
-            run_schedule(&mut large_hub(), &cached_input(full.src_hash), 3600),
-            ScheduleOutcome::Unchanged
-        ));
+        assert_eq!(Previous::of(Some(&full)).hash, full.src_hash);
+        assert!(unchanged(&run_schedule(
+            &mut large_hub(),
+            &cached_input(full.src_hash)
+        )));
     }
 
     #[test]
@@ -878,7 +1122,7 @@ mod tests {
         assert!(!hub.requested("kind=sos"));
         let mut offline = large_hub().with("kind=official", Reply::Fail);
         assert!(matches!(
-            run_schedule(&mut offline, &default_input(), 3600),
+            run_schedule(&mut offline, &default_input()),
             ScheduleOutcome::Failed(SyncError::Network)
         ));
     }
@@ -907,56 +1151,135 @@ mod tests {
     }
 
     #[test]
-    fn body_above_the_limit_is_reported_as_incomplete() {
+    fn body_above_the_limit_without_ranges_is_too_large() {
+        let mut f = Fake::ok(feed(8000, "a"));
         assert!(matches!(
-            run_schedule(&mut Fake::ok(feed(8000, "a")), &input(0), 3600),
+            run_schedule(&mut f, &input(1)),
+            ScheduleOutcome::Failed(SyncError::TooLarge)
+        ));
+        assert!(updated(&mut f, &input(0)).partial);
+    }
+
+    /// \brief A feed of `n` bytes.
+    fn sized(n: usize) -> String {
+        let end = "END:VCALENDAR\r\n";
+        let mut s = feed(8000, "a");
+        s.truncate(s.len() - end.len());
+        s += "X-FILL:";
+        s += &"x".repeat(n - s.len() - 2 - end.len());
+        s + "\r\n" + end
+    }
+
+    #[test]
+    fn ranged_feed_is_read_in_parts() {
+        let step = FEED_PART - FEED_OVERLAP;
+        for n in [
+            FEED_PART + step / 2,
+            FEED_PART + step - 1,
+            FEED_PART + step,
+            FEED_PART + step + 1,
+        ] {
+            let body = sized(n);
+            assert_eq!(body.len(), n);
+            let mut f = Fake::new().with("pub", Reply::Ranged(body.clone(), body));
+            let s = updated(&mut f, &input(0));
+            assert!(!s.partial, "{n}");
+            assert_eq!(usize::from(s.dropped) + s.events.len(), 8000, "{n}");
+        }
+        let small = feed(3, "a");
+        let mut f = Fake::new().with("pub", Reply::Ranged(small.clone(), small));
+        assert_eq!(updated(&mut f, &input(0)).events.len(), 3);
+        assert_eq!(f.requested.len(), 1);
+    }
+
+    #[test]
+    fn feed_that_changes_between_parts_is_incomplete() {
+        let first = sized(2 * FEED_PART - FEED_OVERLAP);
+        let later = first.replacen("Talk 1\r", "Talk one\r", 1);
+        let mut f = Fake::new().with("pub", Reply::Ranged(first, later));
+        assert!(matches!(
+            run_schedule(&mut f, &input(1)),
             ScheduleOutcome::Failed(SyncError::Incomplete)
         ));
     }
 
     #[test]
+    fn conference_list_is_optional() {
+        let fetch = |r: Reply| {
+            block_on(fetch_conferences(
+                &mut Fake::new().with("conferences.json", r),
+            ))
+        };
+        assert_eq!(fetch(Reply::Status(404)), Ok(None));
+        assert_eq!(fetch(Reply::Body("<html></html>".into())), Ok(None));
+        assert_eq!(fetch(Reply::Fail), Err(SyncError::Network));
+        let file = include_str!("../../../conferences.json");
+        let (stored, list) = fetch(Reply::Body(file.into())).unwrap().unwrap();
+        assert_eq!((stored.as_slice(), list.len()), (file.as_bytes(), 2));
+        let large = file.to_string() + &" ".repeat(CONFERENCES_FILE_MAX);
+        assert_eq!(fetch(Reply::Body(large)), Ok(None));
+    }
+
+    #[test]
+    fn conference_list_once_a_day() {
+        let day = CONFERENCES_MAX_AGE_S;
+        assert!(conferences_due(Some(NOW), None));
+        assert!(conferences_due(None, Some(NOW)));
+        assert!(!conferences_due(Some(NOW), Some(NOW - day + 1)));
+        assert!(conferences_due(Some(NOW), Some(NOW - day)));
+        assert!(conferences_due(Some(NOW), Some(NOW + 1)));
+    }
+
+    /// \brief Feeds as the servers send them, cut to a few events.
+    #[test]
+    fn real_feeds() {
+        let load = |body: &str| updated(&mut Fake::ok(body.into()), &input(0));
+        let c3 = load(include_str!("../tests/feeds/40c3.ics"));
+        assert_eq!((c3.events.len(), c3.offset_s), (3, None));
+        assert_eq!(c3.events[0].title, "40C3: Opening Ceremony");
+        let fosdem = load(include_str!("../tests/feeds/fosdem.ics"));
+        assert_eq!(fosdem.events.len(), 3);
+        assert!(fosdem.rooms.iter().any(|r| r.starts_with("AW1.126")));
+        let pretalx = load(include_str!("../tests/feeds/europython.ics"));
+        assert_eq!((pretalx.events.len(), pretalx.offset_s), (2, Some(7200)));
+        assert_eq!(pretalx.events[0].start, 1_783_924_200);
+        let debconf = load(include_str!("../tests/feeds/debconf.ics"));
+        assert!(debconf.events.iter().any(|e| e.end - e.start == 7200));
+    }
+
+    #[test]
     fn failed_sync_keeps_cache() {
         assert!(matches!(
-            run_schedule(&mut Fake::status(500), &input(1), 3600),
+            run_schedule(&mut Fake::status(500), &input(1)),
             ScheduleOutcome::Failed(SyncError::Http(500))
         ));
         assert!(matches!(
-            run_schedule(&mut Fake::drop_after(feed(40, "a"), 3000), &input(1), 3600),
+            run_schedule(&mut Fake::drop_after(feed(40, "a"), 3000), &input(1)),
             ScheduleOutcome::Failed(SyncError::Timeout)
         ));
         assert!(matches!(
             run_schedule(
                 &mut Fake::new().with("pub", Reply::Truncated(feed(40, "a"), 3000)),
-                &input(1),
-                3600
+                &input(1)
             ),
             ScheduleOutcome::Failed(SyncError::Incomplete)
         ));
         assert!(matches!(
-            run_schedule(
-                &mut Fake::new().with("pub", Reply::Incomplete),
-                &input(1),
-                3600
-            ),
+            run_schedule(&mut Fake::new().with("pub", Reply::Incomplete), &input(1)),
             ScheduleOutcome::Failed(SyncError::Incomplete)
         ));
         assert!(matches!(
-            run_schedule(&mut Fake::new().with("pub", Reply::Fail), &input(1), 3600),
+            run_schedule(&mut Fake::new().with("pub", Reply::Fail), &input(1)),
             ScheduleOutcome::Failed(SyncError::Network)
         ));
         assert!(matches!(
-            run_schedule(
-                &mut Fake::ok("<html>not a feed</html>".into()),
-                &input(1),
-                3600
-            ),
-            ScheduleOutcome::Failed(SyncError::Network)
+            run_schedule(&mut Fake::ok("<html>not a feed</html>".into()), &input(1)),
+            ScheduleOutcome::Failed(SyncError::NotCalendar)
         ));
         assert!(matches!(
             run_schedule(
                 &mut Fake::ok("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n".into()),
-                &input(1),
-                3600
+                &input(1)
             ),
             ScheduleOutcome::Failed(SyncError::Incomplete)
         ));
@@ -964,8 +1287,8 @@ mod tests {
 
     #[test]
     fn optional_feed_failure_tolerated() {
-        let hash = |f: Fake| match run_schedule(&mut { f }, &input_fav(0), 3600) {
-            ScheduleOutcome::Updated(s, _) => s.src_hash,
+        let hash = |f: Fake| match run_schedule(&mut { f }, &input_fav(0)) {
+            ScheduleOutcome::Loaded { schedule: s, .. } => s.src_hash,
             _ => panic!(),
         };
         let a = hash(Fake::ok(feed(5, "a")).with("fav", Reply::Fail));
@@ -976,8 +1299,8 @@ mod tests {
     #[test]
     fn hub_favs_flagged() {
         let f = Fake::ok(feed(5, "a")).with("fav", Reply::Body(feed(2, "a")));
-        match run_schedule(&mut { f }, &input_fav(0), 3600) {
-            ScheduleOutcome::Updated(s, _) => {
+        match run_schedule(&mut { f }, &input_fav(0)) {
+            ScheduleOutcome::Loaded { schedule: s, .. } => {
                 let n = s.events.iter().filter(|e| e.flags & F_HUB_FAV != 0).count();
                 assert_eq!(n, 2);
             }
@@ -992,7 +1315,7 @@ mod tests {
             ..input(0)
         };
         let mut f = Fake::ok(feed(5, "a")).with("extra", Reply::Body(feed(2, "e")));
-        let ScheduleOutcome::Updated(s, _) = run_schedule(&mut f, &with, 3600) else {
+        let ScheduleOutcome::Loaded { schedule: s, .. } = run_schedule(&mut f, &with) else {
             panic!()
         };
         assert_eq!(
@@ -1002,8 +1325,9 @@ mod tests {
                 .count(),
             2
         );
-        let ScheduleOutcome::Updated(plain, _) =
-            run_schedule(&mut Fake::ok(feed(5, "a")), &input(0), 3600)
+        let ScheduleOutcome::Loaded {
+            schedule: plain, ..
+        } = run_schedule(&mut Fake::ok(feed(5, "a")), &input(0))
         else {
             panic!()
         };
@@ -1018,7 +1342,7 @@ mod tests {
         };
         let cut = Reply::DropAfter(feed(20, "e"), 2000);
         let mut f = Fake::ok(feed(5, "a")).with("extra", cut);
-        let ScheduleOutcome::Updated(s, _) = run_schedule(&mut f, &with, 3600) else {
+        let ScheduleOutcome::Loaded { schedule: s, .. } = run_schedule(&mut f, &with) else {
             panic!()
         };
         assert_eq!(s.events.len(), 5);
@@ -1026,7 +1350,7 @@ mod tests {
         let crowded = Fake::ok(feed(EVENTS_MAX, "a"))
             .with("extra", Reply::DropAfter(feed(EVENTS_MAX, "e"), 200_000));
         assert!(matches!(
-            run_schedule(&mut { crowded }, &with, 3600),
+            run_schedule(&mut { crowded }, &with),
             ScheduleOutcome::Failed(SyncError::Incomplete)
         ));
     }
@@ -1040,7 +1364,7 @@ mod tests {
                 i.extra_url = Some("https://x/extra".into());
             }
             let part = if extra { "extra" } else { "fav" };
-            run_schedule(&mut Fake::ok(feed(5, "a")).with(part, reply), &i, 3600)
+            run_schedule(&mut Fake::ok(feed(5, "a")).with(part, reply), &i)
         };
         for extra in [false, true] {
             assert!(matches!(
@@ -1068,7 +1392,7 @@ mod tests {
         }
         assert!(matches!(
             failed(Reply::Status(404), false),
-            ScheduleOutcome::Updated(..)
+            ScheduleOutcome::Loaded { .. }
         ));
         assert!(matches!(
             failed(Reply::Status(404), true),
@@ -1084,8 +1408,8 @@ mod tests {
             .with("fav", Reply::Status(404))
             .with("extra", Reply::Status(404));
         assert!(matches!(
-            run_schedule(&mut f, &i, 3600),
-            ScheduleOutcome::Updated(..)
+            run_schedule(&mut f, &i),
+            ScheduleOutcome::Loaded { .. }
         ));
     }
 

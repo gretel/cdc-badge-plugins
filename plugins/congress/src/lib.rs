@@ -9,6 +9,7 @@ extern crate alloc;
 pub mod agent;
 pub mod app;
 pub mod cache;
+pub mod conference;
 pub mod consts;
 pub mod core;
 pub mod friends;

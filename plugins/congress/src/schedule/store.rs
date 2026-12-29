@@ -5,13 +5,16 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::model::{DescRef, Event, Schedule};
-use crate::core::bytes::{self, seal, truncate_utf8, Reader, TRAILER_LEN};
+use crate::core::bytes::{truncate_utf8, Reader, TRAILER_LEN};
 #[cfg(test)]
-use crate::core::hash::{fnv1a64, FNV_SEED};
+use crate::core::hash::fnv1a64;
+use crate::core::hash::{body_hash, FNV_SEED};
 
 const MAGIC: &[u8; 4] = b"CGS1";
-const VERSION: u8 = 2;
-const HEADER_LEN: usize = 4 + 1 + 4 + 8 + 1 + 2;
+const VERSION: u8 = 3;
+const HEADER_LEN: usize = 4 + 1 + 8 + 4 + 8 + 1 + 2;
+/// Stored UTC offset of a calendar without a time zone of its own.
+const NO_OFFSET: i32 = i32::MIN;
 const COUNT_LEN: usize = 2;
 /// Bytes of one event record without its title text.
 const RECORD_FIXED_LEN: usize = 8 + 8 + 8 + 1 + 1 + 1 + 1 + 1 + 4 + 2;
@@ -19,6 +22,9 @@ const RECORD_FIXED_LEN: usize = 8 + 8 + 8 + 1 + 1 + 1 + 1 + 1 + 4 + 2;
 const UUID_TEXT_LEN: usize = 36;
 const UUID_BYTES: usize = 16;
 const UUID_DASHES: [usize; 4] = [8, 13, 18, 23];
+/// Position of the first digit of every byte.
+const UUID_DIGITS: [usize; UUID_BYTES] =
+    [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34];
 const TAG_UUID: u8 = 0;
 const TAG_RAW: u8 = 1;
 
@@ -67,12 +73,21 @@ fn push_table(out: &mut Vec<u8>, t: &[String]) {
     }
 }
 
-/// \brief Verify and strip the FNV trailer.
+/// \brief Append the checksum of the large files, which reads eight bytes per round.
+fn seal(mut body: Vec<u8>) -> Vec<u8> {
+    let h = body_hash(FNV_SEED, &body);
+    body.extend_from_slice(&h.to_le_bytes());
+    body
+}
+
+/// \brief Verify and strip the checksum.
 fn unseal(b: &[u8]) -> Result<&[u8], StoreError> {
-    if b.len() < TRAILER_LEN {
-        return Err(StoreError::Truncated);
-    }
-    bytes::unseal(b).ok_or(StoreError::Checksum)
+    let (body, tail) = b
+        .split_last_chunk::<TRAILER_LEN>()
+        .ok_or(StoreError::Truncated)?;
+    (body_hash(FNV_SEED, body) == u64::from_le_bytes(*tail))
+        .then_some(body)
+        .ok_or(StoreError::Checksum)
 }
 
 /// \brief Encode the index file (everything except UIDs and descriptions).
@@ -80,7 +95,8 @@ pub fn encode_index(s: &Schedule) -> Vec<u8> {
     let mut o = Vec::with_capacity(index_len(s));
     o.extend_from_slice(MAGIC);
     o.push(VERSION);
-    o.extend_from_slice(&s.year.to_le_bytes());
+    o.extend_from_slice(&s.source.to_le_bytes());
+    o.extend_from_slice(&s.offset_s.unwrap_or(NO_OFFSET).to_le_bytes());
     o.extend_from_slice(&s.src_hash.to_le_bytes());
     o.push(u8::from(s.partial));
     o.extend_from_slice(&s.dropped.to_le_bytes());
@@ -125,7 +141,8 @@ pub fn decode_index(b: &[u8]) -> Result<Schedule, StoreError> {
     }
     let mut r = Reader(unseal(b)?);
     truncated(r.take(MAGIC.len() + 1))?;
-    let year = i32::from_le_bytes(truncated(r.arr())?);
+    let source = u64::from_le_bytes(truncated(r.arr())?);
+    let offset_s = i32::from_le_bytes(truncated(r.arr())?);
     let src_hash = u64::from_le_bytes(truncated(r.arr())?);
     let partial = truncated(r.u8())? != 0;
     let dropped = u16::from_le_bytes(truncated(r.arr())?);
@@ -154,7 +171,8 @@ pub fn decode_index(b: &[u8]) -> Result<Schedule, StoreError> {
         });
     }
     Ok(Schedule {
-        year,
+        source,
+        offset_s: (offset_s != NO_OFFSET).then_some(offset_s),
         src_hash,
         partial,
         dropped,
@@ -179,17 +197,12 @@ fn uuid_to_bytes(s: &str) -> Option<[u8; UUID_BYTES]> {
     if b.len() != UUID_TEXT_LEN {
         return None;
     }
-    let mut digits =
-        b.iter()
-            .enumerate()
-            .filter_map(|(i, &c)| match (UUID_DASHES.contains(&i), c) {
-                (true, b'-') => None,
-                (true, _) => Some(None),
-                (false, c) => Some(hex_val(c)),
-            });
+    if UUID_DASHES.iter().any(|&at| b[at] != b'-') {
+        return None;
+    }
     let mut out = [0u8; UUID_BYTES];
-    for o in &mut out {
-        *o = digits.next()??.checked_shl(4)? | digits.next()??;
+    for (o, at) in out.iter_mut().zip(UUID_DIGITS) {
+        *o = hex_val(b[at])? << 4 | hex_val(b[at + 1])?;
     }
     Some(out)
 }
@@ -251,7 +264,6 @@ pub fn desc<'a>(bucket: &'a [u8], r: &DescRef) -> &'a str {
 mod tests {
     use super::*;
     use crate::consts::{BUCKETS_MAX, BUCKET_MAX, EVENTS_MAX, INDEX_MAX_BYTES, NAME_MAX};
-    use crate::core::bytes::seal;
     use crate::schedule::ical::IcalEvent;
     use crate::schedule::model::{ScheduleBuilder, F_OFFICIAL};
 
@@ -419,7 +431,7 @@ mod tests {
         let mut o = Vec::new();
         o.extend_from_slice(MAGIC);
         o.push(VERSION);
-        o.extend_from_slice(&[0; 4 + 8 + 2]);
+        o.extend_from_slice(&[0; HEADER_LEN - MAGIC.len() - 1]);
         o.extend_from_slice(&[0, 0]);
         o.extend_from_slice(&u16::MAX.to_le_bytes());
         assert_eq!(decode_index(&seal(o)), Err(StoreError::Truncated));

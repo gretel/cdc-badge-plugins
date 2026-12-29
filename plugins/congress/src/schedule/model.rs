@@ -47,7 +47,10 @@ pub struct Event {
 /// \brief Schedule; `uids[i]` belongs to `events[i]`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Schedule {
-    pub year: i32,
+    /// `Conference::tag` of the conference.
+    pub source: u64,
+    /// UTC offset of the time zone the calendar defines.
+    pub offset_s: Option<i32>,
     pub src_hash: u64,
     /// A feed was not loaded in full: an event may be missing here although it still exists.
     pub partial: bool,
@@ -81,6 +84,13 @@ pub fn event_key(uid: &str, summary: &str, start: i64) -> u64 {
     } else {
         fnv1a64(FNV_SEED, uid.as_bytes())
     }
+}
+
+/// \brief `s` made printable and cut to `max` bytes.
+fn text(s: &str, max: usize, newlines: bool) -> String {
+    let mut s = printable(s, newlines);
+    s.truncate(truncate_utf8(&s, max).len());
+    s
 }
 
 struct Entry {
@@ -123,24 +133,27 @@ fn place_desc(
 /// It holds at most `EVENTS_MAX + BUILDER_SLACK` events: on reaching that it keeps the first `EVENTS_MAX` in
 /// schedule order, so feeds of any length build in bounded memory.
 pub struct ScheduleBuilder {
-    year: i32,
+    source: u64,
     rooms: Vec<String>,
     tracks: Vec<String>,
     entries: Vec<Entry>,
     /// Events dropped so far, and how many of them were personal.
     dropped: usize,
     dropped_personal: usize,
+    /// `entries` are in schedule order and within `EVENTS_MAX`.
+    sorted: bool,
 }
 
 impl ScheduleBuilder {
-    pub fn new(year: i32) -> Self {
+    pub fn new(source: u64) -> Self {
         Self {
-            year,
+            source,
             rooms: Vec::new(),
             tracks: Vec::new(),
             entries: Vec::new(),
             dropped: 0,
             dropped_personal: 0,
+            sorted: false,
         }
     }
 
@@ -161,6 +174,7 @@ impl ScheduleBuilder {
         let room = intern(&mut self.rooms, &ev.location);
         let key = event_key(&ev.uid, &ev.summary, ev.start);
         let end_max = ev.start.saturating_add(EVENT_DURATION_MAX_S);
+        self.sorted = false;
         self.entries.push(Entry {
             ev: Event {
                 key,
@@ -169,7 +183,7 @@ impl ScheduleBuilder {
                 room,
                 track,
                 flags,
-                title: String::from(truncate_utf8(&printable(&ev.summary, false), TITLE_MAX)),
+                title: text(&ev.summary, TITLE_MAX, false),
                 desc: DescRef::default(),
             },
             uid: if ev.uid.len() <= UID_MAX {
@@ -177,7 +191,7 @@ impl ScheduleBuilder {
             } else {
                 String::new()
             },
-            desc: String::from(truncate_utf8(&printable(&ev.description, true), DESC_MAX)),
+            desc: text(&ev.description, DESC_MAX, true),
         });
         if self.entries.len() >= EVENTS_MAX + BUILDER_SLACK {
             self.prune();
@@ -185,8 +199,22 @@ impl ScheduleBuilder {
     }
 
     /// \brief Keep the first `EVENTS_MAX` entries in schedule order; equal keys keep the order of adding.
-    fn prune(&mut self) {
-        self.entries.sort_by_key(|e| (e.ev.start, e.ev.room));
+    pub fn prune(&mut self) {
+        if self.sorted {
+            return;
+        }
+        self.sorted = true;
+        // Sorting positions moves the large entries once instead of at every step.
+        let mut order: Vec<(i64, u8, usize)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.ev.start, e.ev.room, i))
+            .collect();
+        order.sort_unstable();
+        let mut entries: Vec<Option<Entry>> = self.entries.drain(..).map(Some).collect();
+        self.entries
+            .extend(order.iter().filter_map(|&(_, _, i)| entries[i].take()));
         let cut = self.entries.get(EVENTS_MAX..).unwrap_or_default();
         self.dropped += cut.len();
         self.dropped_personal += cut.iter().filter(|e| e.ev.flags & F_PERSONAL != 0).count();
@@ -220,7 +248,7 @@ impl ScheduleBuilder {
         let total = self.entries.len() + self.dropped;
         let mut size = base_len(&self.rooms, &self.tracks);
         let mut s = Schedule {
-            year: self.year,
+            source: self.source,
             src_hash,
             rooms: self.rooms,
             tracks: self.tracks,
@@ -265,7 +293,7 @@ mod tests {
 
     #[test]
     fn long_feeds_keep_the_earliest_events_in_bounded_memory() {
-        let mut b = ScheduleBuilder::new(2026);
+        let mut b = ScheduleBuilder::new(0);
         let n = 4 * EVENTS_MAX as i64;
         for i in (0..n).rev() {
             b.add(ev(i, ""), 0);
@@ -283,7 +311,7 @@ mod tests {
 
     #[test]
     fn discarded_personal_events_are_not_counted() {
-        let mut b = ScheduleBuilder::new(2026);
+        let mut b = ScheduleBuilder::new(0);
         for i in 0..EVENTS_MAX as i64 {
             b.add(ev(i + 1, "p"), 0);
         }
@@ -301,7 +329,7 @@ mod tests {
 
     #[test]
     fn text_is_printable_and_spans_are_bounded() {
-        let mut b = ScheduleBuilder::new(2026);
+        let mut b = ScheduleBuilder::new(0);
         b.add(
             IcalEvent {
                 summary: "a\nb\u{1b}c".into(),

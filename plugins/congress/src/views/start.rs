@@ -4,17 +4,17 @@
 use alloc::string::{String, ToString};
 
 use super::layout::*;
-use super::{info, my_plan_day, myday, Cx, StartEntry, StartState};
+use super::{my_plan_day, myday, Cx, StartEntry, StartState};
 use crate::gfx::paint::Painter;
 use crate::gfx::text::{truncate, Font};
 use crate::gfx::widgets::footer;
 use crate::i18n::fill;
 
-/// \brief Title row text: congress label and the plugin's purpose, the plugin name without a congress.
+/// \brief Title row text: the conference and the plugin's purpose.
 pub(super) fn title(cx: &Cx) -> String {
-    info::label(cx).map_or_else(
-        || cx.tr.tr("title_plugin"),
-        |label| fill(&cx.tr.tr("title_start"), &[("label", &label)]),
+    fill(
+        &cx.tr.tr("title_start"),
+        &[("label", cx.data.conference.name())],
     )
 }
 
@@ -29,7 +29,8 @@ pub(super) fn label(cx: &Cx, e: StartEntry) -> String {
             )
         }
         StartEntry::Schedule => cx.tr.tr("name_schedule"),
-        StartEntry::Info => cx.tr.tr("start_info"),
+        StartEntry::Info if cx.data.conference.is_congress() => cx.tr.tr("start_info"),
+        StartEntry::Info => cx.tr.tr("start_sync"),
     }
 }
 

@@ -274,6 +274,8 @@ pub mod keypad;
 pub mod lifecycle;
 pub mod lockscreen;
 pub mod log;
+#[doc(hidden)]
+pub mod manifest;
 pub mod msg;
 pub mod net;
 pub mod nvs;
@@ -307,26 +309,32 @@ static GLOBAL: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
 ///        exports the host reads at load time.
 ///
 /// Every plugin must invoke this exactly once, in the module that defines its
-/// lifecycle exports. The build then fails unless that module defines the four
-/// required exports `plugin_init`, `plugin_deinit`, `plugin_on_enter` and
-/// `plugin_on_exit` as `extern "C" fn() -> i32`, the type the host checks at
-/// load (`sdk/plugin_lifecycle.h`).
+/// lifecycle exports. The exports return the `host_api_level_min` of the
+/// `meta.json` next to the plugin's `Cargo.toml`; a missing or malformed level,
+/// or one this SDK does not have, fails the build. It also fails unless that
+/// module defines the four required exports `plugin_init`, `plugin_deinit`,
+/// `plugin_on_enter` and `plugin_on_exit` as `extern "C" fn() -> i32`, the type
+/// the host checks at load (`sdk/plugin_lifecycle.h`).
 #[macro_export]
 macro_rules! plugin_main {
     () => {
         const _: [extern "C" fn() -> i32; 4] =
             [plugin_init, plugin_deinit, plugin_on_enter, plugin_on_exit];
+        const REQUIRED_API_LEVEL: [u16; 3] = $crate::manifest::api_level(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/meta.json"
+        )));
         #[no_mangle]
         pub extern "C" fn plugin_required_api_major() -> u16 {
-            $crate::HOST_API_LEVEL_MAJOR
+            REQUIRED_API_LEVEL[0]
         }
         #[no_mangle]
         pub extern "C" fn plugin_required_api_minor() -> u16 {
-            $crate::HOST_API_LEVEL_MINOR
+            REQUIRED_API_LEVEL[1]
         }
         #[no_mangle]
         pub extern "C" fn plugin_required_api_patch() -> u16 {
-            $crate::HOST_API_LEVEL_PATCH
+            REQUIRED_API_LEVEL[2]
         }
     };
 }

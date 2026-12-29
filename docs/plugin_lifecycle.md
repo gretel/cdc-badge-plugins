@@ -6,10 +6,13 @@ load → init → prerequisites → on_enter → [running] → on_exit → relea
 
 ## Required exports
 
-- `plugin_required_api_major()` - returns `HOST_API_LEVEL_MAJOR`
-- `plugin_required_api_minor()` - returns `HOST_API_LEVEL_MINOR`
-- `plugin_required_api_patch()` - optional, returns `HOST_API_LEVEL_PATCH`; 0
-  without it
+- `plugin_required_api_major()`, `plugin_required_api_minor()` - the level in
+  `host_api_level_min` of the plugin's `meta.json`
+- `plugin_required_api_patch()` - optional, the patch of that level; 0 without
+  the export
+
+Return the plugin's own level and not `HOST_API_LEVEL_*` of the SDK, or older
+firmware refuses a plugin it could run.
 
 The host reads them at load and refuses a plugin whose major differs from the
 firmware's or whose (minor, patch) is above it, and one whose required exports
@@ -19,8 +22,11 @@ are missing or whose exports have the wrong type.
 - `plugin_on_enter()` - called when the user opens the plugin
 - `plugin_on_exit()` - called when the user leaves the plugin
 
-The Rust `plugin_main!()` macro generates the API-level exports for you and fails
-the build when one of the four lifecycle exports above is missing or has another
+The Rust `plugin_main!()` macro generates the API-level exports from the
+`meta.json` next to `Cargo.toml` and fails the build when its
+`host_api_level_min` is missing, malformed or newer than the SDK. The
+`CMakeLists.txt` of the C template does the same with `PLUGIN_API_*`. The macro
+also fails the build when one of the four lifecycle exports above is missing or has another
 type than `extern "C" fn() -> i32`.
 
 ## Optional exports

@@ -1,8 +1,9 @@
-"""Tests for the icon and --wasm checks of tools/validate_manifest.py.
+"""Tests for the manifest and --wasm checks of tools/validate_manifest.py.
 
 Run from the repo root: python3 -m unittest discover -s tools/tests
 """
 
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -113,6 +114,62 @@ class ApiLevelTest(unittest.TestCase):
         for level in ("0.9.5", "0.10", "1.0", "0.9.", "0.9.3.1", ".9", "0", "0.9.x", "0.9.65536", ""):
             with self.assertRaises(vm.ManifestError, msg=level):
                 vm.check_api_level(level)
+
+
+def module(level, imports=(), nested_const=False) -> bytes:
+    """A module that exports the API level and imports functions of "cdc"."""
+    names = ("major", "minor", "patch")[:len(level)]
+    imported = b"".join(b"\x03cdc" + bytes([len(name)]) + name.encode() + b"\x00\x00" for name in imports)
+    exported = b"".join(
+        bytes([len(name) + 20]) + b"plugin_required_api_" + name.encode() + bytes([0, len(imports) + i])
+        for i, name in enumerate(names))
+    ret = b"\x0f" if nested_const else b""
+    bodies = [b"\x00\x41" + bytes([value]) + ret + b"\x0b" for value in level]
+    code = b"".join(bytes([len(body)]) + body for body in bodies)
+    return (HEADER + section(1, b"\x01\x60\x00\x01\x7f")
+            + section(2, bytes([len(imports)]) + imported)
+            + section(3, bytes([len(level)]) + bytes(len(level)))
+            + section(7, bytes([len(level)]) + exported)
+            + section(10, bytes([len(level)]) + code))
+
+
+class WasmApiLevelTest(unittest.TestCase):
+    def check(self, declared, *args, **kwargs):
+        vm.check_wasm_api_level({"host_api_level_min": declared}, module(*args, **kwargs))
+
+    def test_exported_level_equals_the_manifest(self):
+        self.check("0.9.3", (0, 9, 3), ["host_log"])
+        self.check("0.9", (0, 9, 0), nested_const=True)
+        self.check("0.9", (0, 9))
+        for declared, level in (("0.9.3", (0, 9, 4)), ("0.9.3", (0, 9)), ("0.9", (0, 8, 0)), ("0.9", (0,))):
+            with self.assertRaises(vm.ManifestError):
+                self.check(declared, level)
+
+    def test_function_of_a_newer_level(self):
+        self.check("0.9.3", (0, 9, 3), ["host_ui_announce"])
+        with self.assertRaises(vm.ManifestError):
+            self.check("0.9", (0, 9, 0), ["host_log", "host_ui_announce"])
+
+    def test_capability_of_a_newer_level(self):
+        needed = {"uart_trigger": vm.CAPABILITY_LEVELS["uart_trigger"]}
+        vm.check_needed_levels({"host_api_level_min": "0.9.4"}, needed)
+        with self.assertRaises(vm.ManifestError):
+            vm.check_needed_levels({"host_api_level_min": "0.9.3"}, needed)
+
+    def test_table_matches_the_header(self):
+        """The functions host_api.h documents with "Host API level x.y.z"."""
+        header = vm.HOST_API_HEADER.read_text()
+        documented = {}
+        for comment in re.finditer(r"/\*\*.*?\*/", header, re.S):
+            level = re.search(r"Host API level (\d+\.\d+\.\d+)", comment.group())
+            if not level:
+                continue
+            end = r"/\*\* \\} \*/" if "\\defgroup" in comment.group() else ";"
+            block = header[comment.end():comment.end() + re.search(end, header[comment.end():]).start()]
+            code = re.sub(r"/\*.*?\*/|//[^\n]*", "", block, flags=re.S)
+            for name in re.findall(r"\b(host_\w+)\s*\(", code):
+                documented[name] = vm.parse_api_level(level.group(1))
+        self.assertEqual(documented, vm.FUNCTION_LEVELS)
 
 
 if __name__ == "__main__":

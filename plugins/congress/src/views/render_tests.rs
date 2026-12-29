@@ -486,8 +486,7 @@ fn empty_my_plan_shows_the_key_footer() {
 }
 
 #[test]
-fn info_header_names_the_congress_through_i18n() {
-    assert!(used_keys().iter().any(|k| k == "congress_label"));
+fn info_header_names_the_congress() {
     let r = render(&Screen::Info(Default::default()), &ctx_at(14, 32));
     assert!(
         r.texts().iter().any(|t| t.starts_with("Info · 40C3")),

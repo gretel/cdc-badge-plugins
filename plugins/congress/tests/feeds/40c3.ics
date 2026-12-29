@@ -1,0 +1,57 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+CALSCALE:GREGORIAN
+X-WR-CALNAME:40th Chaos Communication Congress ICal Feed
+BEGIN:VEVENT
+SUMMARY:40C3: Opening Ceremony
+DTSTART:20261227T100000Z
+DTEND:20261227T103000Z
+UID:67fc59ed-a487-5e7c-97bf-1a508a460e10
+CATEGORIES:official,Chaos Community Creations
+DESCRIPTION:Full details: https://events.ccc.de/congress/2026/hub/en/event
+ /40c3-2576-40c3-opening-ceremony/\nc3nav (access): https://40c3.c3nav.de/l
+ /access\n\nDescription:\nHier gibt’s die wichtigsten Infos für den Cong
+ ress und den Einstieg in vier Tage voller Ideen\, Hacks\, Party und Commun
+ ity. Bitte vorbildlich verhalten\, zumindest bis zum Ende des Openings.\n
+LOCATION:access
+URL:https://events.ccc.de/congress/2026/hub/en/event/40c3-2576-40c3-openin
+ g-ceremony/
+END:VEVENT
+BEGIN:VEVENT
+SUMMARY:Fake Devs\, Real Threat: Disrupting the DPRK IT Worker Pipeline
+DTSTART:20261227T103500Z
+DTEND:20261227T111500Z
+UID:bd1c9f9e-7124-504f-a237-7fe5ed8822de
+CATEGORIES:not recorded,official,Ethics\, Society and Politics
+DESCRIPTION:Full details: https://events.ccc.de/congress/2026/hub/en/event
+ /40c3-3011-fake-devs-real-threat-disrupting-the-dprk-it-worker-pipeline/\n
+ c3nav (modify): https://40c3.c3nav.de/l/modify\n\nDescription:\nThis talk 
+ walks through the entire arc of Operation Daybreak\, a solo honeypot opera
+ tion targeting DPRK IT worker fraud. I created a fake seed-stage startup c
+ alled Daybreak Technologies\, posted job listings on Indeed\, and onboarde
+ d eleven suspected operatives into monitored infrastructure. The talk cove
+ rs how operatives find and apply to jobs\, how they refer each other into 
+LOCATION:modify
+URL:https://events.ccc.de/congress/2026/hub/en/event/40c3-3011-fake-devs-r
+ eal-threat-disrupting-the-dprk-it-worker-pipeline/
+END:VEVENT
+BEGIN:VEVENT
+SUMMARY:KI-Bullshit im Beruf - und was man als Betriebsrat dagegen tun kan
+ n
+DTSTART:20261227T103500Z
+DTEND:20261227T111500Z
+UID:1fc52f9a-4231-534f-aa03-700ac69e6661
+CATEGORIES:official,Ethics\, Society and Politics
+DESCRIPTION:Full details: https://events.ccc.de/congress/2026/hub/en/event
+ /40c3-3362-ki-bullshit-im-beruf-und-was-man-als-betriebsrat-dagegen-tun-ka
+ nn/\nc3nav (inspect): https://40c3.c3nav.de/l/inspect\n\nDescription:\nDer
+  Präsident des Arbeitgeberverbands stellt Betriebsräte als "Standortnach
+ teil" für Deutschland dar\, die tiefgreifenden Strukturveränderungen im 
+ Wege stehen. Offensichtlich machen Betriebsräte hier etwas richtig: Tats
+ ächlich stehen sie gerne im Weg\, wenn die Veränderungen so mies geplant
+  und umgesetzt werden\, dass Kolleg:innen - und damit das Unternehmen - Sc
+LOCATION:inspect
+URL:https://events.ccc.de/congress/2026/hub/en/event/40c3-3362-ki-bullshit
+ -im-beruf-und-was-man-als-betriebsrat-dagegen-tun-kann/
+END:VEVENT
+END:VCALENDAR

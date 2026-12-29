@@ -37,3 +37,7 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# The schedule parser runs over megabytes; at "z" it takes a third more instructions.
+[profile.release.package.congress]
+opt-level = "s"

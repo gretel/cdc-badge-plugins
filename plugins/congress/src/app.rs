@@ -4,6 +4,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::conference::{host, Conference};
 use crate::consts::{
     AUTO_SYNC_RETRY_EMPTY_S, AUTO_SYNC_RETRY_S, DEFAULT_LAT, DEFAULT_LON, DEFAULT_MASTO,
     MASTO_ACCOUNT_MAX, NVS_LAT, NVS_LON, NVS_MASTO, TEXT_INPUT_MAX_CHARS, TRAVEL_CHOICES_MIN,
@@ -12,7 +13,7 @@ use crate::consts::{
 use crate::core::civil::{to_local, SECS_PER_MIN};
 use crate::friends::book::{Friend, FriendBook};
 use crate::friends::payload::{self, PayloadError};
-use crate::i18n::{fill, fmt_day_time, Tr};
+use crate::i18n::{fill, fmt_day, fmt_day_time, Tr};
 use crate::model::Model;
 use crate::schedule::model::F_HUB_FAV;
 use crate::sync::{SyncError, SyncPlan, SyncReport};
@@ -43,6 +44,12 @@ pub mod key {
     pub const NO_SCHEDULE: &str = "empty_no_data";
     pub const SYNCING: &str = "empty_syncing";
     pub const SEARCH_TITLE: &str = "search_title";
+    pub const CONFERENCE_TITLE: &str = "conf_title";
+    pub const CONFERENCE_OWN: &str = "conf_own";
+    pub const CONFERENCE_URL: &str = "conf_url";
+    pub const CONFERENCE_BAD_URL: &str = "conf_bad_url";
+    pub const CONFERENCE_MOVED: &str = "conf_moved";
+    pub const MAIN_ONLY_WITHOUT: &str = "main_only_without";
     pub const FRIENDS_EMPTY: &str = "friends_empty";
     pub const FRIEND_REMOVE: &str = "friend_remove";
     pub const FRIENDS_FROM: &str = "friends_from";
@@ -64,6 +71,12 @@ pub mod key {
         NO_SCHEDULE,
         SYNCING,
         SEARCH_TITLE,
+        CONFERENCE_TITLE,
+        CONFERENCE_OWN,
+        CONFERENCE_URL,
+        CONFERENCE_BAD_URL,
+        CONFERENCE_MOVED,
+        MAIN_ONLY_WITHOUT,
         FRIENDS_EMPTY,
         FRIEND_REMOVE,
         FRIENDS_FROM,
@@ -187,20 +200,18 @@ pub enum MenuItem {
     Filter,
     Share,
     Friends,
-    Sources,
-    InfoSettings,
+    Settings,
     Status,
 }
 
 impl MenuItem {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::Help,
         Self::Sync,
         Self::Filter,
         Self::Share,
         Self::Friends,
-        Self::Sources,
-        Self::InfoSettings,
+        Self::Settings,
         Self::Status,
     ];
 
@@ -221,27 +232,74 @@ impl MenuItem {
             Self::Filter => "menu_filter_all",
             Self::Share => "menu_share",
             Self::Friends => "menu_friends",
-            Self::Sources => "menu_sources",
-            Self::InfoSettings => "menu_info",
+            Self::Settings => "menu_settings",
             Self::Status => "menu_status",
         }
+    }
+
+    /// \brief Whether the entry makes sense for `c`: only a congress tells official events from others.
+    pub fn applies(self, c: &Conference) -> bool {
+        self != Self::Filter || c.is_congress()
+    }
+}
+
+/// \brief Entry of the settings; the item id is the position in `ALL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsItem {
+    Conference,
+    MainOnly,
+    Sources,
+    Info,
+}
+
+impl SettingsItem {
+    pub const ALL: [Self; 4] = [Self::Conference, Self::MainOnly, Self::Sources, Self::Info];
+
+    pub fn applies(self, c: &Conference) -> bool {
+        match self {
+            Self::Conference => true,
+            Self::MainOnly => c.has_extra_feeds(),
+            Self::Sources | Self::Info => c.is_congress(),
+        }
+    }
+
+    pub fn label(self, tr: &dyn Tr, c: &Conference, main_only: bool) -> String {
+        match self {
+            Self::Conference => fill(&tr.tr("set_conference"), &[("name", c.name())]),
+            Self::MainOnly if main_only => tr.tr("set_main_only_on"),
+            Self::MainOnly => tr.tr("set_main_only_off"),
+            Self::Sources => tr.tr("menu_sources"),
+            Self::Info => tr.tr("menu_info"),
+        }
+    }
+}
+
+/// \brief List entry of a conference: its name and first day.
+pub fn conference_label(tr: &dyn Tr, c: &Conference) -> String {
+    match c.span(0) {
+        Some((start, _)) => fill(
+            &tr.tr("title_ctx"),
+            &[
+                ("name", c.name()),
+                ("ctx", &fmt_day(tr, &to_local(start, 0))),
+            ],
+        ),
+        None => String::from(c.name()),
     }
 }
 
 /// \brief Schedule source the user can edit; the item id is the position in `ALL`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
-    Public,
     HubFav,
     Extra,
 }
 
 impl Source {
-    pub const ALL: [Self; 3] = [Self::Public, Self::HubFav, Self::Extra];
+    pub const ALL: [Self; 2] = [Self::HubFav, Self::Extra];
 
     pub fn label_key(self) -> &'static str {
         match self {
-            Self::Public => "src_public",
             Self::HubFav => "src_hubfav",
             Self::Extra => "src_extra",
         }
@@ -390,11 +448,10 @@ pub fn friend_book(blob: &[u8]) -> Option<FriendBook> {
 pub fn receive(
     book: &mut FriendBook,
     data: &[u8],
-    year: Option<i32>,
+    share_id: i32,
     now: i64,
 ) -> Result<String, &'static str> {
-    let year = year.ok_or(MSG_WRONG_CONGRESS)?;
-    let p = payload::decode_for(data, year).map_err(|e| match e {
+    let p = payload::decode_for(data, share_id).map_err(|e| match e {
         PayloadError::WrongYear => MSG_WRONG_CONGRESS,
         _ => MSG_INVALID,
     })?;
@@ -426,7 +483,7 @@ pub fn friend_label(tr: &dyn Tr, f: &Friend, offset_s: i32) -> String {
 }
 
 /// \brief The present toast texts joined by the list separator; `None` when there are none.
-pub fn combine_toasts(tr: &dyn Tr, parts: [Option<String>; 2]) -> Option<String> {
+pub fn combine_toasts(tr: &dyn Tr, parts: [Option<String>; 3]) -> Option<String> {
     let parts: Vec<String> = parts.into_iter().flatten().collect();
     (!parts.is_empty()).then(|| parts.join(&tr.tr("sep")))
 }
@@ -436,8 +493,13 @@ pub fn sync_error_text(tr: &dyn Tr, e: SyncError) -> String {
         SyncError::Http(code) => fill(&tr.tr("err_http"), &[("code", &code.to_string())]),
         SyncError::Network => tr.tr("err_network"),
         SyncError::Incomplete => tr.tr("err_incomplete"),
-        SyncError::NoYear => tr.tr("empty_clock"),
+        SyncError::TooLarge => tr.tr("err_too_large"),
+        SyncError::NotCalendar => tr.tr("err_not_calendar"),
+        SyncError::NoEvents => tr.tr("err_no_events"),
+        SyncError::NoClock => tr.tr("empty_clock"),
         SyncError::Storage => tr.tr("err_storage"),
+        SyncError::NoRoom => tr.tr("err_no_room"),
+        SyncError::NoRoomForDescriptions => tr.tr("err_no_room_desc"),
         SyncError::Timeout => tr.tr("err_timeout"),
         SyncError::Partial => tr.tr("err_partial"),
     }
@@ -502,6 +564,11 @@ pub fn status_text(
             ],
         ));
     }
+    let source = host(m.conference.url());
+    lines.push(fill(&tr.tr("status_source"), &[("host", source)]));
+    if !m.conference.credit().is_empty() {
+        lines.push(String::from(m.conference.credit()));
+    }
     lines.join(LINE_BREAK)
 }
 
@@ -510,13 +577,15 @@ mod host {
     use super::*;
     use crate::agent::{self, AgentCmd};
     use crate::cache;
+    use crate::conference::{self, HTTPS};
     use crate::consts::{
-        AUTO_WIFI_TIMEOUT_MS, DEFAULT_SRC_PUB, DEFAULT_TRAVEL_MIN, NICK_MAX, NVS_ALARMS,
-        NVS_AUTO_FAIL_AT, NVS_FAVS, NVS_FILTER, NVS_NICK, NVS_SRC_PUB, NVS_TRAVEL, NVS_YEAR,
-        PROGRESS_REDRAW_KB, RMEM_EXTRA, RMEM_HUBFAV, SEARCH_MAX, TOAST_MS, TRAVEL_INPUT_DIGITS,
-        WIFI_TIMEOUT_MS,
+        AUTO_WIFI_TIMEOUT_MS, CONFERENCES_MAX, DEFAULT_TRAVEL_MIN, NICK_MAX, NVS_AUTO_FAIL_AT,
+        NVS_CONF, NVS_CONF_AT, NVS_FILTER, NVS_MAIN_ONLY, NVS_NICK, NVS_NO_ROOM, NVS_SRC_PUB,
+        NVS_TRAVEL, PROGRESS_REDRAW_KB, RMEM_EXTRA, RMEM_HUBFAV, SEARCH_MAX, TOAST_MS,
+        TRAVEL_INPUT_DIGITS, WIFI_TIMEOUT_MS,
     };
     use crate::core::bytes::truncate_utf8;
+    use crate::core::civil::{Zone, SECS_PER_DAY};
     use crate::friends::book;
     use crate::friends::payload::{encode, FavPayload};
     use crate::gfx::canvas::CanvasPainter;
@@ -526,7 +595,7 @@ mod host {
     use crate::mine::favs::{self, FavSet};
     use crate::net;
     use crate::prefs::{self, erase, read_blob, rmem_text, setting};
-    use crate::sync;
+    use crate::sync::{self, Previous, Progress, SyncJobInput};
     use crate::views::{self, Action, Cx, Screen};
     use alloc::boxed::Box;
     use alloc::format;
@@ -534,7 +603,6 @@ mod host {
     use cdc_badge_plugin::{
         canvas, cmd, describe, log, msg, nvs, plugin_main, power, rmem, time, ui, Error, PluginCell,
     };
-    use core::cell::Cell;
     use core::future::Future;
     use core::pin::Pin;
     use core::task::Poll;
@@ -558,6 +626,11 @@ mod host {
     const ACT_HIDE: u32 = 14;
     const ACT_SHOW: u32 = 15;
     const ACT_SEARCH: u32 = 16;
+    const ACT_SETTINGS_MENU: u32 = 17;
+    const ACT_CONFERENCE: u32 = 18;
+    const ACT_OWN_URL: u32 = 19;
+    /// Item id of the own calendar in the list of conferences.
+    const OWN_CALENDAR: u32 = CONFERENCES_MAX as u32;
     /// `user_data` of a confirmed dialog or input.
     const CONFIRMED: u32 = 1;
     /// Canvas widgets are not used.
@@ -611,10 +684,8 @@ mod host {
         friend_book(&read_blob(book::NVS_KEY, book::BLOB_MAX).ok()?)
     }
 
-    /// \brief Congress year of `m`'s schedule, else the year the last sync stored.
-    fn congress_year(m: Option<&Model>) -> Option<i32> {
-        m.and_then(|m| m.schedule().map(|s| s.year))
-            .or_else(|| prefs::get_u32(NVS_YEAR).and_then(|y| i32::try_from(y).ok()))
+    fn flag(key: &str) -> bool {
+        prefs::get_u32(key).is_some_and(|v| v != 0)
     }
 
     fn last_travel() -> u16 {
@@ -651,6 +722,12 @@ mod host {
         /// Alarms moved and removed by the last schedule update.
         sync_alarms: Option<(u16, u16)>,
         job: Option<SyncJob>,
+        /// Description buckets of the loaded schedule that are not stored.
+        kept: Vec<Vec<u8>>,
+        /// Known conferences in the order of the open list.
+        conferences: Vec<Conference>,
+        /// The list of conferences was opened and no other view since.
+        choosing: bool,
         /// Keys changed the screen; the next tick draws it, once for all keys delivered before it.
         redraw: bool,
         /// Alt text of the screen drawn last.
@@ -669,8 +746,7 @@ mod host {
         /// Schedule view that was open when a schedule sync started, with the key of its selected event; dropped when
         /// the user leaves that view.
         place: Option<(Screen, Option<u64>)>,
-        /// Response body bytes received so far.
-        received: Rc<Cell<usize>>,
+        progress: Rc<Progress>,
     }
 
     impl App {
@@ -688,35 +764,106 @@ mod host {
                 pending: Pending::None,
                 sync_alarms: None,
                 job: None,
+                kept: Vec::new(),
+                conferences: Vec::new(),
+                choosing: false,
                 redraw: false,
                 alt: None,
                 described: describe::Committed::new(),
             };
             let m = &mut app.model;
-            if let Some(s) = cache::load_schedule() {
-                m.set_schedule(s);
-            }
             m.info = cache::load_info();
             m.info_at = m.info.as_ref().map(|i| i.fetched_at);
-            m.status.schedule_at = cache::schedule_at();
+            let friends = load_friends();
+            app.loaded.friends = friends.is_some();
+            app.model.friends = friends.unwrap_or_default();
+            app.open_conference(cache::selected_conference());
+            app
+        }
+
+        /// \brief Show conference `c` with what is stored for it.
+        fn open_conference(&mut self, c: Conference) {
+            let m = &mut self.model;
+            m.clear_schedule();
+            m.bucket = None;
+            self.kept.clear();
+            if let Some(s) = cache::load_schedule_of(&c) {
+                m.set_schedule(s);
+            }
+            m.status.schedule_at = m.schedule().and(cache::schedule_at());
             m.status.last_error = m
                 .schedule()
                 .is_some_and(|s| s.partial)
                 .then_some(SyncError::Partial);
-            m.official_only = prefs::get_u32(NVS_FILTER).is_some_and(|v| v != 0);
-            let friends = load_friends();
-            app.loaded.friends = friends.is_some();
-            app.model.friends = friends.unwrap_or_default();
-            app.load_mine();
-            app
+            m.official_only = c.is_congress() && flag(NVS_FILTER);
+            m.conference = c;
+            self.sync_alarms = None;
+            self.top = Screen::Start(Default::default());
+            self.detail = None;
+            self.load_mine();
+        }
+
+        /// \brief Select conference `c`, store the choice and sync its schedule when that is not up to date.
+        ///        Favorites and alarms of the conference before stay stored.
+        fn select_conference(&mut self, c: Conference) {
+            if !save_blob(NVS_CONF, &c.to_json()) {
+                return;
+            }
+            prefs::warn_err(NVS_AUTO_FAIL_AT, erase(NVS_AUTO_FAIL_AT));
+            self.job = None;
+            self.model.status.syncing = false;
+            self.open_conference(c);
+            let plan = self.stale();
+            if plan.schedule {
+                self.sync(plan, WIFI_TIMEOUT_MS, true);
+            } else {
+                self.draw(false);
+            }
+        }
+
+        /// \brief Time zone and day cut of the shown times.
+        fn zone(&self) -> Zone {
+            let calendar = self.model.schedule().and_then(|s| s.offset_s);
+            self.model
+                .conference
+                .zone(calendar, time::timezone_offset())
+        }
+
+        /// \brief Whether feeds are left out that the conference has.
+        fn main_only(&self) -> bool {
+            self.model.conference.has_extra_feeds() && flag(NVS_MAIN_ONLY)
+        }
+
+        /// \brief What an automatic sync has to refresh.
+        fn stale(&self) -> SyncPlan {
+            let m = &self.model;
+            let plan = sync::plan(
+                now(),
+                m.schedule().and(m.status.schedule_at),
+                m.info_at,
+                false,
+            );
+            self.for_conference(plan)
+        }
+
+        /// \brief `plan` without the info that only a congress has, and with the conference list when it is due.
+        fn for_conference(&self, mut plan: SyncPlan) -> SyncPlan {
+            plan.info &= self.model.conference.is_congress();
+            plan.conferences = (plan.schedule || plan.info) && Self::conferences_due();
+            plan
+        }
+
+        fn conferences_due() -> bool {
+            let asked_at = prefs::get_u32(NVS_CONF_AT).map(i64::from);
+            sync::conferences_due(now(), asked_at)
         }
 
         /// \brief Load favorites and the alarm book, dropping alarms the firmware no longer has.
         fn load_mine(&mut self) {
-            let favs = read_blob(NVS_FAVS, favs::BLOB_MAX)
+            let favs = read_blob(&self.model.conference.favs_key(), favs::BLOB_MAX)
                 .ok()
                 .and_then(|b| FavSet::from_blob(&b));
-            let book = read_blob(NVS_ALARMS, alarms::BLOB_MAX)
+            let book = read_blob(&self.model.conference.alarms_key(), alarms::BLOB_MAX)
                 .ok()
                 .and_then(|b| AlarmBook::from_blob(&b));
             self.loaded.favs = favs.is_some();
@@ -729,10 +876,13 @@ mod host {
         }
 
         fn cx(&self) -> Cx<'_> {
+            let zone = self.zone();
             Cx {
                 data: &self.model,
                 now: now(),
-                offset_s: time::timezone_offset(),
+                offset_s: zone.offset_s,
+                cutoff_h: zone.cutoff_h,
+                clock_offset_s: time::timezone_offset(),
                 battery: Some(power::battery_pct()),
                 tr: &SdkTr,
             }
@@ -791,16 +941,23 @@ mod host {
             if self.model.bucket.as_ref().is_some_and(|(n, _)| *n == b) {
                 return;
             }
-            self.model.bucket = cache::load_bucket(b, hash).map(|bytes| (b, bytes));
+            let kept = self.kept.get(usize::from(b)).cloned();
+            self.model.bucket = kept
+                .or_else(|| cache::load_bucket(b, hash))
+                .map(|bytes| (b, bytes));
         }
 
         fn auto_sync(&mut self) {
-            let plan = sync::plan(
-                now(),
-                self.model.schedule().and(self.model.status.schedule_at),
-                self.model.info_at,
-                false,
-            );
+            let mut plan = self.stale();
+            if plan.schedule && self.model.schedule().is_none() && flag(NVS_NO_ROOM) {
+                if cache::has_room() {
+                    prefs::warn_err(NVS_NO_ROOM, erase(NVS_NO_ROOM));
+                } else {
+                    plan.schedule = false;
+                    self.model.status.last_error = Some(SyncError::NoRoom);
+                    toast(&tr("empty_no_room"));
+                }
+            }
             let fail_at = prefs::get_u32(NVS_AUTO_FAIL_AT).map(i64::from);
             if auto_sync_due(plan, now(), fail_at, self.model.schedule().is_some()) {
                 self.sync(plan, AUTO_WIFI_TIMEOUT_MS, false);
@@ -819,27 +976,38 @@ mod host {
                 self.top,
                 Screen::Day(_) | Screen::MyDay(_) | Screen::Results(_)
             );
+            // Buckets kept in memory mean that the cache lacks something: the same schedule is then stored again.
+            let prev = if self.kept.is_empty() {
+                Previous::of(self.model.schedule())
+            } else {
+                Previous::default()
+            };
             let place = (plan.schedule && on_schedule)
                 .then(|| (self.top.clone(), views::selected_key(&self.top, &self.cx())));
             if plan.schedule {
                 self.model.clear_schedule();
                 self.model.bucket = None;
+                self.kept.clear();
                 self.top = views::rebuild(&self.top, None, &self.cx());
                 self.detail = None;
             }
-            let received = Rc::new(Cell::new(0));
+            let progress = Rc::new(Progress::default());
             self.job = Some(SyncJob {
                 run: Box::pin(sync::sync_now(
-                    plan,
-                    time::timezone_offset(),
-                    wifi_timeout_ms,
-                    received.clone(),
+                    SyncJobInput {
+                        plan,
+                        conference: self.model.conference.clone(),
+                        main_only: self.main_only(),
+                        prev,
+                        wifi_timeout_ms,
+                    },
+                    progress.clone(),
                 )),
                 plan,
                 manual,
                 detail_key,
                 place,
-                received,
+                progress,
             });
             self.model.status.syncing = true;
             self.model.status.received_kb = 0;
@@ -848,7 +1016,7 @@ mod host {
 
         /// \brief Start a sync of everything that the user asked for.
         fn manual_sync(&mut self) {
-            let plan = sync::plan(None, None, None, true);
+            let plan = self.for_conference(sync::plan(None, None, None, true));
             self.sync(plan, WIFI_TIMEOUT_MS, true);
         }
 
@@ -858,7 +1026,12 @@ mod host {
                 return;
             };
             let polled = net::step(job.run.as_mut());
-            let kb = job.received.get() / BYTES_PER_KIB;
+            let kb = job.progress.received.get() / BYTES_PER_KIB;
+            let schedule = job.progress.schedule.take();
+            if let Some(report) = schedule {
+                self.finish_part(report);
+                return;
+            }
             match polled {
                 Poll::Pending => {
                     let shown = self.model.status.received_kb;
@@ -869,32 +1042,74 @@ mod host {
                 }
                 Poll::Ready(report) => {
                     if let Some(job) = self.job.take() {
-                        self.finish_sync(&job, report);
+                        self.finish_sync(&job, report, false);
                     }
                 }
             }
         }
 
+        /// \brief Take over the synced schedule while the job goes on with the rest of its plan.
+        fn finish_part(&mut self, report: SyncReport) {
+            let Some(mut job) = self.job.take() else {
+                return;
+            };
+            let rest = SyncPlan {
+                schedule: false,
+                ..job.plan
+            };
+            job.plan = SyncPlan {
+                schedule: true,
+                info: false,
+                conferences: false,
+            };
+            self.finish_sync(&job, report, true);
+            job.plan = rest;
+            // The result was shown; of the rest only an error is.
+            job.manual = false;
+            job.place = None;
+            self.job = Some(job);
+        }
+
         /// \brief Move the alarms with a synced schedule, reload what changed and redraw; a toast reports the
-        ///        result of a manual sync and the error of an automatic one.
-        fn finish_sync(&mut self, job: &SyncJob, mut report: SyncReport) {
+        ///        result of a manual sync and the error of an automatic one. `more` tells that the job goes on.
+        fn finish_sync(&mut self, job: &SyncJob, mut report: SyncReport, more: bool) {
             let plan = job.plan;
+            self.take_conferences(report.conferences.take());
+            let keep_missing = self.main_only();
             let m = &mut self.model;
-            m.status.syncing = false;
-            m.status.schedule_at = cache::schedule_at();
+            m.status.syncing = more;
             if plan.schedule {
-                if let Some(sched) = cache::load_schedule() {
-                    m.set_schedule(sched);
+                match report.loaded.take() {
+                    Some(loaded) => {
+                        m.set_schedule(loaded.schedule);
+                        self.kept = loaded.buckets;
+                    }
+                    None => {
+                        if let Some(sched) = cache::load_schedule_of(&m.conference) {
+                            m.set_schedule(sched);
+                        }
+                    }
                 }
+            }
+            if plan.schedule {
+                m.status.schedule_at = if report.schedule_warning == Some(SyncError::NoRoom) {
+                    now()
+                } else {
+                    m.schedule().and(cache::schedule_at())
+                };
             }
             if matches!(report.schedule, Some(Ok(_))) && time::is_time_set() && self.loaded.alarms {
                 let mut book = core::mem::take(&mut m.alarms);
                 if let Some(sched) = m.schedule() {
+                    let offset_s = m
+                        .conference
+                        .zone(sched.offset_s, time::timezone_offset())
+                        .offset_s;
                     let adjusted = sync::adjust_alarms(
-                        &mut book,
+                        (&m.conference.alarms_key(), &mut book),
                         sched,
-                        time::unix_time(),
-                        (&SdkTr, time::timezone_offset()),
+                        keep_missing,
+                        (&SdkTr, offset_s),
                         &mut report,
                     );
                     report.schedule_warning = report.schedule_warning.or(adjusted.err());
@@ -902,8 +1117,12 @@ mod host {
                 m.alarms = book;
             }
             let s = summarize(&report);
-            m.status.last_error = s.error;
+            if plan.schedule || s.error.is_some() {
+                m.status.last_error = s.error;
+            }
             let stored = match s.error {
+                // The failure of the schedule before it stays.
+                None if !plan.schedule && m.status.last_error.is_some() => Ok(()),
                 None => erase(NVS_AUTO_FAIL_AT),
                 Some(_) if !job.manual || report.schedule_partial => nvs::set_u32(
                     NVS_AUTO_FAIL_AT,
@@ -940,7 +1159,13 @@ mod host {
                     .map_or_else(|| tr(key::SYNC_DONE), |e| sync_error_text(&SdkTr, e))
             });
             let alarms = sync_alarms_toast(&SdkTr, report.alarms_moved, report.alarms_removed);
-            if let Some(text) = combine_toasts(&SdkTr, [result, alarms]) {
+            let moved = report.moved.as_ref().map(|c| {
+                fill(
+                    &tr(key::CONFERENCE_MOVED),
+                    &[("name", c.name()), ("host", host(c.url()))],
+                )
+            });
+            if let Some(text) = combine_toasts(&SdkTr, [moved, result, alarms]) {
                 toast(&text);
             }
         }
@@ -951,6 +1176,7 @@ mod host {
             let Some(k) = key_of(code) else {
                 return false;
             };
+            self.choosing = false;
             let mut screen = self.current();
             let action = views::key(&mut screen, &self.cx(), k);
             match screen {
@@ -1040,7 +1266,10 @@ mod host {
                 toast(&tr(key::FAV_FULL));
                 return;
             }
-            if !save_blob(NVS_FAVS, &self.model.favs.to_blob()) {
+            if !save_blob(
+                &self.model.conference.favs_key(),
+                &self.model.favs.to_blob(),
+            ) {
                 self.model.favs.toggle(key);
             }
         }
@@ -1049,7 +1278,10 @@ mod host {
         fn add_fav(&mut self, key: u64) {
             if self.loaded.favs
                 && self.model.favs.insert(key)
-                && !save_blob(NVS_FAVS, &self.model.favs.to_blob())
+                && !save_blob(
+                    &self.model.conference.favs_key(),
+                    &self.model.favs.to_blob(),
+                )
             {
                 self.model.favs.toggle(key);
             }
@@ -1112,14 +1344,15 @@ mod host {
             &mut self,
             f: impl FnOnce(&mut AlarmBook, &crate::schedule::model::Schedule) -> Result<(), AlarmError>,
         ) -> Option<Result<(), AlarmError>> {
+            let alarms_key = self.model.conference.alarms_key();
             let mut book = core::mem::take(&mut self.model.alarms);
             let r = self.model.schedule().map(|s| f(&mut book, s));
             self.model.alarms = book;
             r.as_ref()?;
-            let stored = match nvs::set_blob(NVS_ALARMS, &self.model.alarms.to_blob()) {
+            let stored = match nvs::set_blob(&alarms_key, &self.model.alarms.to_blob()) {
                 Ok(()) => Ok(()),
                 Err(e) => {
-                    warn(NVS_ALARMS, e);
+                    warn(&alarms_key, e);
                     Err(AlarmError::Save)
                 }
             };
@@ -1127,7 +1360,7 @@ mod host {
         }
 
         fn set_alarm(&mut self, i: usize, travel: u16) {
-            let offset = time::timezone_offset();
+            let offset = self.zone().offset_s;
             let r =
                 self.edit_alarms(|book, s| alarms_host::set(book, s, i, travel, &SdkTr, offset));
             match r {
@@ -1170,7 +1403,8 @@ mod host {
 
         fn open_menu(&self) {
             let mut menu = ui::ContextMenuBuilder::new(&tr(key::MENU_TITLE)).on_select(ACT_MENU);
-            for item in MenuItem::ALL {
+            let conference = &self.model.conference;
+            for item in MenuItem::ALL.into_iter().filter(|i| i.applies(conference)) {
                 let label = tr(item.label_key(self.model.official_only));
                 menu = menu.item(label, item.id(), ui::UI_ICON_NONE);
             }
@@ -1191,19 +1425,7 @@ mod host {
                 Some(MenuItem::Filter) => self.toggle_filter(),
                 Some(MenuItem::Share) => self.share(),
                 Some(MenuItem::Friends) => self.friends_list(false),
-                Some(MenuItem::Sources) => {
-                    let mut list = ui::ListBuilder::new(tr(MenuItem::Sources.label_key(false)))
-                        .on_select(ACT_SOURCES);
-                    for (n, s) in Source::ALL.iter().enumerate() {
-                        list = list.item(tr(s.label_key()), n as u32, ui::UI_ICON_NONE);
-                    }
-                    log::if_err(
-                        TAG,
-                        list.push()
-                            .and_then(|()| ui::set_footer(tr(key::SOURCES_FOOTER))),
-                    );
-                }
-                Some(MenuItem::InfoSettings) => self.settings_list(false),
+                Some(MenuItem::Settings) => self.settings_menu(),
                 Some(MenuItem::Status) => log::if_err(
                     TAG,
                     ui::push_info(
@@ -1211,7 +1433,7 @@ mod host {
                         status_text(
                             &SdkTr,
                             &self.model,
-                            time::timezone_offset(),
+                            self.zone().offset_s,
                             cache::bytes(),
                             self.sync_alarms,
                         ),
@@ -1219,6 +1441,163 @@ mod host {
                 ),
                 None => {}
             }
+        }
+
+        fn settings_menu(&self) {
+            let c = &self.model.conference;
+            let mut list = ui::ListBuilder::new(tr(MenuItem::Settings.label_key(false)))
+                .on_select(ACT_SETTINGS_MENU);
+            for (n, item) in SettingsItem::ALL.iter().enumerate() {
+                if item.applies(c) {
+                    let label = item.label(&SdkTr, c, self.main_only());
+                    list = list.item(label, n as u32, ui::UI_ICON_NONE);
+                }
+            }
+            log::if_err(TAG, list.push());
+        }
+
+        fn on_settings_menu(&mut self, id: u32) {
+            match by_id(&SettingsItem::ALL, id) {
+                Some(SettingsItem::Conference) => self.choose_conference(),
+                Some(SettingsItem::MainOnly) => self.toggle_main_only(),
+                Some(SettingsItem::Sources) => Self::sources_list(),
+                Some(SettingsItem::Info) => self.settings_list(false),
+                None => {}
+            }
+        }
+
+        fn sources_list() {
+            let mut list = ui::ListBuilder::new(tr("menu_sources")).on_select(ACT_SOURCES);
+            for (n, s) in Source::ALL.iter().enumerate() {
+                list = list.item(tr(s.label_key()), n as u32, ui::UI_ICON_NONE);
+            }
+            log::if_err(
+                TAG,
+                list.push()
+                    .and_then(|()| ui::set_footer(tr(key::SOURCES_FOOTER))),
+            );
+        }
+
+        /// \brief Switch the loading of all feeds on or off and sync again; a toast names what is left out.
+        fn toggle_main_only(&mut self) {
+            let on = !self.main_only();
+            log::if_err(TAG, ui::pop());
+            if let Err(e) = nvs::set_u32(NVS_MAIN_ONLY, u32::from(on)) {
+                warn(NVS_MAIN_ONLY, e);
+                toast(&tr(key::ERR_SAVE));
+                return;
+            }
+            if on {
+                let feeds = self.model.conference.extra_labels().join(&tr("list_sep"));
+                toast(&fill(&tr(key::MAIN_ONLY_WITHOUT), &[("feeds", &feeds)]));
+            }
+            self.job = None;
+            let plan = SyncPlan {
+                schedule: true,
+                info: false,
+                conferences: false,
+            };
+            self.sync(plan, WIFI_TIMEOUT_MS, true);
+        }
+
+        /// \brief Show the known conferences in place of the settings and refresh their list when that is due.
+        fn choose_conference(&mut self) {
+            log::if_err(TAG, ui::pop());
+            self.set_conferences(cache::conferences());
+            self.conference_list(false);
+            self.choosing = true;
+            if self.job.is_none() && Self::conferences_due() {
+                let plan = SyncPlan {
+                    schedule: false,
+                    info: false,
+                    conferences: true,
+                };
+                self.sync(plan, AUTO_WIFI_TIMEOUT_MS, false);
+            }
+        }
+
+        fn set_conferences(&mut self, mut list: Vec<Conference>) {
+            let offset_s = i64::from(time::timezone_offset());
+            let today = now().map(|t| (t + offset_s).div_euclid(SECS_PER_DAY));
+            conference::sort(&mut list, today);
+            self.conferences = list;
+        }
+
+        /// \brief Take over a loaded list: the entry of the shown conference, and the open selection.
+        fn take_conferences(&mut self, list: Option<Vec<Conference>>) {
+            let Some(list) = list else {
+                return;
+            };
+            if let Some(c) = list.iter().find(|c| c.same_as(&self.model.conference)) {
+                self.model.conference = c.clone();
+            }
+            let shown = core::mem::take(&mut self.conferences);
+            self.set_conferences(list);
+            if self.choosing && !SHOWN.get() && self.conferences != shown {
+                self.conference_list(true);
+            }
+        }
+
+        fn conference_list(&self, replace: bool) {
+            let selected = &self.model.conference;
+            let icon = |on: bool| {
+                if on {
+                    ui::UI_ICON_SUCCESS
+                } else {
+                    ui::UI_ICON_NONE
+                }
+            };
+            let mut list =
+                ui::ListBuilder::new(tr(key::CONFERENCE_TITLE)).on_select(ACT_CONFERENCE);
+            for (n, c) in self.conferences.iter().enumerate() {
+                list = list.item(
+                    conference_label(&SdkTr, c),
+                    n as u32,
+                    icon(c.same_as(selected)),
+                );
+            }
+            list = list.item(
+                tr(key::CONFERENCE_OWN),
+                OWN_CALENDAR,
+                icon(selected.is_own()),
+            );
+            log::if_err(TAG, if replace { list.replace() } else { list.push() });
+        }
+
+        fn on_conference(&mut self, id: u32) {
+            if id == OWN_CALENDAR {
+                self.choosing = false;
+                let stored = prefs::get_str(NVS_SRC_PUB);
+                let initial = stored.as_deref().unwrap_or(HTTPS);
+                log::if_err(
+                    TAG,
+                    ui::push_t9_input(
+                        &tr(key::CONFERENCE_URL),
+                        Some(initial),
+                        TEXT_INPUT_MAX_CHARS,
+                        ACT_OWN_URL,
+                    ),
+                );
+                return;
+            }
+            let Some(c) = self.conferences.get(id as usize).cloned() else {
+                return;
+            };
+            log::if_err(TAG, ui::pop());
+            self.select_conference(c);
+        }
+
+        fn on_own_url(&mut self) {
+            let text = input_text(usize::from(TEXT_INPUT_MAX_CHARS));
+            let Some(c) = Conference::own(text.trim()) else {
+                toast(&tr(key::CONFERENCE_BAD_URL));
+                return;
+            };
+            if let Err(e) = nvs::set_str(NVS_SRC_PUB, c.url()) {
+                warn(NVS_SRC_PUB, e);
+            }
+            log::if_err(TAG, ui::pop());
+            self.select_conference(c);
         }
 
         fn toggle_filter(&mut self) {
@@ -1257,12 +1636,8 @@ mod host {
         }
 
         fn send_favs(&self, nick: &str) {
-            let Some(year) = congress_year(Some(&self.model)) else {
-                toast(&tr(key::NO_SCHEDULE));
-                return;
-            };
             let payload = encode(&FavPayload {
-                year,
+                year: self.model.conference.share_id(),
                 nick: String::from(nick),
                 keys: share_keys(&self.model),
             });
@@ -1275,7 +1650,7 @@ mod host {
         fn friends_list(&self, replace: bool) {
             let mut list =
                 ui::ListBuilder::new(tr(MenuItem::Friends.label_key(false))).on_select(ACT_FRIENDS);
-            let offset = time::timezone_offset();
+            let offset = self.zone().offset_s;
             for (n, f) in self.model.friends.friends.iter().enumerate() {
                 list = list.item(friend_label(&SdkTr, f, offset), n as u32, ui::UI_ICON_NONE);
             }
@@ -1325,7 +1700,6 @@ mod host {
 
         fn source_value(src: Source) -> Option<String> {
             match src {
-                Source::Public => Some(setting(NVS_SRC_PUB, DEFAULT_SRC_PUB)),
                 Source::HubFav => rmem_text(RMEM_HUBFAV),
                 Source::Extra => rmem_text(RMEM_EXTRA),
             }
@@ -1354,18 +1728,13 @@ mod host {
             let text = input_text(usize::from(TEXT_INPUT_MAX_CHARS));
             let text = text.trim();
             let slot = match src {
-                Source::Public => None,
-                Source::HubFav => Some(RMEM_HUBFAV),
-                Source::Extra => Some(RMEM_EXTRA),
+                Source::HubFav => RMEM_HUBFAV,
+                Source::Extra => RMEM_EXTRA,
             };
-            let r = match (slot, text.is_empty()) {
-                (None, true) => erase(NVS_SRC_PUB),
-                (None, false) => nvs::set_str(NVS_SRC_PUB, text),
-                (Some(name), true) => {
-                    rmem::is_used(name)
-                        .and_then(|used| if used { rmem::erase(name) } else { Ok(()) })
-                }
-                (Some(name), false) => rmem::write(name, text.as_bytes()),
+            let r = if text.is_empty() {
+                rmem::is_used(slot).and_then(|used| if used { rmem::erase(slot) } else { Ok(()) })
+            } else {
+                rmem::write(slot, text.as_bytes())
             };
             if let Err(e) = r {
                 warn(src.label_key(), e);
@@ -1374,8 +1743,7 @@ mod host {
         }
 
         fn settings_list(&self, replace: bool) {
-            let mut list = ui::ListBuilder::new(tr(MenuItem::InfoSettings.label_key(false)))
-                .on_select(ACT_SETTINGS);
+            let mut list = ui::ListBuilder::new(tr("menu_info")).on_select(ACT_SETTINGS);
             for (n, s) in InfoSetting::ALL.iter().enumerate() {
                 let (key, default) = s.nvs();
                 let label = fill(&tr(s.label_key()), &[("value", &setting(key, default))]);
@@ -1438,6 +1806,9 @@ mod host {
                 ACT_NICK if confirmed => self.on_nick(),
                 ACT_FRIENDS => self.on_friend(data),
                 ACT_FRIEND_REMOVE if confirmed => self.remove_friend(),
+                ACT_SETTINGS_MENU => self.on_settings_menu(data),
+                ACT_CONFERENCE => self.on_conference(data),
+                ACT_OWN_URL if confirmed => self.on_own_url(),
                 ACT_SOURCES => self.on_source(data),
                 ACT_SOURCE_INPUT if confirmed => self.on_source_input(),
                 ACT_SETTINGS => self.on_setting(data),
@@ -1466,9 +1837,9 @@ mod host {
             toast(&tr(key::ERR_LOAD));
             return;
         };
-        let year =
-            with_app(|a| congress_year(Some(&a.model))).unwrap_or_else(|| congress_year(None));
-        match receive(&mut friends, &r.data, year, now().unwrap_or(0)) {
+        let share_id = with_app(|a| a.model.conference.share_id())
+            .unwrap_or_else(|| cache::selected_conference().share_id());
+        match receive(&mut friends, &r.data, share_id, now().unwrap_or(0)) {
             Ok(nick) => {
                 if !save_blob(book::NVS_KEY, &friends.to_blob()) {
                     return;
@@ -1570,7 +1941,7 @@ mod host {
         let mut changed = false;
         let rc = cmd::handle(len, |c| {
             changed = !matches!(agent::parse(c), Ok(AgentCmd::List(_)) | Err(_));
-            agent::send(agent::run(c, time::timezone_offset()))
+            agent::send(agent::run(c))
         });
         if changed {
             with_app(|a| {
@@ -1605,10 +1976,12 @@ mod tests {
     const STALE: SyncPlan = SyncPlan {
         schedule: true,
         info: false,
+        conferences: false,
     };
     const FRESH: SyncPlan = SyncPlan {
         schedule: false,
         info: false,
+        conferences: false,
     };
 
     fn ev(uid: &str, day: u8, hour: u8) -> IcalEvent {
@@ -1625,7 +1998,7 @@ mod tests {
     }
 
     fn model(uids: &[&str]) -> Model {
-        let mut b = ScheduleBuilder::new(2026);
+        let mut b = ScheduleBuilder::new(0);
         for (n, u) in uids.iter().enumerate() {
             b.add(ev(u, 28, 10 + n as u8), 0);
         }
@@ -1847,7 +2220,7 @@ mod tests {
 
     #[test]
     fn shared_keys_are_favorites_and_hub_favorites() {
-        let mut b = ScheduleBuilder::new(2026);
+        let mut b = ScheduleBuilder::new(0);
         b.add(ev("hub", 28, 10), F_HUB_FAV);
         b.add(ev("plain", 28, 11), 0);
         let mut m = Model::default();
@@ -1879,28 +2252,21 @@ mod tests {
     fn received_favorites() {
         let mut book = FriendBook::default();
         assert_eq!(
-            receive(&mut book, &payload(2026, "anna"), Some(2026), 5),
+            receive(&mut book, &payload(2026, "anna"), 2026, 5),
             Ok(String::from("anna"))
         );
         assert_eq!(book.friends[0].received_at, 5);
         assert_eq!(book.count_for(2), 1);
         assert_eq!(
-            receive(&mut book, &payload(2025, "bo"), Some(2026), 5),
+            receive(&mut book, &payload(2025, "bo"), 2026, 5),
             Err("msg_wrong_congress")
         );
-        assert_eq!(
-            receive(&mut book, &payload(2026, "bo"), None, 5),
-            Err("msg_wrong_congress")
-        );
-        assert_eq!(
-            receive(&mut book, b"junk", Some(2026), 5),
-            Err("msg_invalid")
-        );
+        assert_eq!(receive(&mut book, b"junk", 2026, 5), Err("msg_invalid"));
         for i in 0..crate::consts::FRIENDS_MAX {
-            let _ = receive(&mut book, &payload(2026, &i.to_string()), Some(2026), 5);
+            let _ = receive(&mut book, &payload(2026, &i.to_string()), 2026, 5);
         }
         assert_eq!(
-            receive(&mut book, &payload(2026, "late"), Some(2026), 5),
+            receive(&mut book, &payload(2026, "late"), 2026, 5),
             Err("msg_friends_full")
         );
     }
@@ -1910,7 +2276,7 @@ mod tests {
         assert_eq!(friend_book(&[]), Some(FriendBook::default()));
         assert_eq!(friend_book(b"garbage"), None);
         let mut b = FriendBook::default();
-        receive(&mut b, &payload(2026, "anna"), Some(2026), 5).unwrap();
+        receive(&mut b, &payload(2026, "anna"), 2026, 5).unwrap();
         assert_eq!(friend_book(&b.to_blob()), Some(b));
     }
 
@@ -1919,7 +2285,7 @@ mod tests {
         let tr = ManifestTr::new("en");
         let mut b = FriendBook::default();
         let at = local_to_utc(2026, 12, 28, 9, 5, OFF);
-        receive(&mut b, &payload(2026, "anna"), Some(2026), at).unwrap();
+        receive(&mut b, &payload(2026, "anna"), 2026, at).unwrap();
         let label = friend_label(&tr, &b.friends[0], OFF);
         assert!(label.contains("anna") && label.contains("09:05"), "{label}");
     }
@@ -1928,7 +2294,7 @@ mod tests {
     fn friend_without_receive_time_is_listed_without_date() {
         let tr = ManifestTr::new("en");
         let mut b = FriendBook::default();
-        receive(&mut b, &payload(2026, "anna"), Some(2026), 0).unwrap();
+        receive(&mut b, &payload(2026, "anna"), 2026, 0).unwrap();
         assert_eq!(b.friends[0].received_at, 0);
         assert_eq!(friend_label(&tr, &b.friends[0], OFF), "anna");
     }
@@ -1938,12 +2304,12 @@ mod tests {
         let tr = ManifestTr::new("en");
         let done = Some(String::from("Sync done"));
         let moved = sync_alarms_toast(&tr, 1, 2);
-        let both = combine_toasts(&tr, [done.clone(), moved.clone()]).unwrap();
+        let both = combine_toasts(&tr, [None, done.clone(), moved.clone()]).unwrap();
         assert!(both.starts_with("Sync done"), "{both}");
         assert!(both.ends_with(moved.as_deref().unwrap()), "{both}");
-        assert_eq!(combine_toasts(&tr, [done.clone(), None]), done);
-        assert_eq!(combine_toasts(&tr, [None, moved.clone()]), moved);
-        assert_eq!(combine_toasts(&tr, [None, None]), None);
+        assert_eq!(combine_toasts(&tr, [None, done.clone(), None]), done);
+        assert_eq!(combine_toasts(&tr, [None, None, moved.clone()]), moved);
+        assert_eq!(combine_toasts(&tr, [None, None, None]), None);
     }
 
     #[test]
@@ -1953,7 +2319,12 @@ mod tests {
         let texts: Vec<String> = [
             SyncError::Network,
             SyncError::Incomplete,
-            SyncError::NoYear,
+            SyncError::TooLarge,
+            SyncError::NotCalendar,
+            SyncError::NoEvents,
+            SyncError::NoClock,
+            SyncError::NoRoom,
+            SyncError::NoRoomForDescriptions,
             SyncError::Storage,
             SyncError::Timeout,
             SyncError::Partial,
@@ -1985,13 +2356,14 @@ mod tests {
         m.status.last_error = Some(SyncError::Network);
         let text = status_text(&tr, &m, OFF, 2049, Some((1, 2)));
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 6, "{text}");
+        assert_eq!(lines.len(), 7, "{text}");
+        assert!(lines[6].contains("api.events.ccc.de"), "{text}");
         assert!(lines[0].contains("09:05"), "{text}");
         assert!(lines[1].contains('2'), "{text}");
         assert!(lines[2].contains('3'), "{text}");
         assert!(lines[4].contains(&sync_error_text(&tr, SyncError::Network)));
         let empty = status_text(&tr, &Model::default(), OFF, 0, None);
-        assert_eq!(empty.lines().count(), 5);
+        assert_eq!(empty.lines().count(), 6);
         assert!(empty
             .lines()
             .next()
@@ -2020,7 +2392,12 @@ mod tests {
         for e in [
             SyncError::Network,
             SyncError::Incomplete,
-            SyncError::NoYear,
+            SyncError::TooLarge,
+            SyncError::NotCalendar,
+            SyncError::NoEvents,
+            SyncError::NoClock,
+            SyncError::NoRoom,
+            SyncError::NoRoomForDescriptions,
             SyncError::Storage,
             SyncError::Timeout,
             SyncError::Partial,
@@ -2028,18 +2405,25 @@ mod tests {
             sync_error_text(&rec, e);
         }
         sync_alarms_toast(&rec, 1, 1);
-        combine_toasts(&rec, [Some(String::new()), Some(String::new())]);
+        combine_toasts(&rec, [None, Some(String::new()), Some(String::new())]);
         for c in alarm_choices(5, true) {
             c.label(&rec);
         }
         let mut b = FriendBook::default();
-        receive(&mut b, &payload(2026, "anna"), Some(2026), 0).unwrap();
+        receive(&mut b, &payload(2026, "anna"), 2026, 0).unwrap();
         friend_label(&rec, &b.friends[0], OFF);
         let mut keys = rec.0.into_inner();
+        let rec2 = RecordingTr(RefCell::new(Vec::new()));
         for item in MenuItem::ALL {
             keys.push(item.label_key(false).into());
             keys.push(item.label_key(true).into());
         }
+        for s in SettingsItem::ALL {
+            for on in [false, true] {
+                s.label(&rec2, &Conference::default(), on);
+            }
+        }
+        keys.extend(rec2.0.into_inner());
         for s in Source::ALL {
             keys.push(s.label_key().into());
         }

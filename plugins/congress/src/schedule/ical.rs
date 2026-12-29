@@ -4,19 +4,25 @@
 use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
-use memchr::{memchr, memchr2};
 
 use crate::consts::{
     CAT_NOT_RECORDED, CAT_OFFICIAL, ICAL_CATEGORIES_MAX, ICAL_DEFAULT_DURATION_S,
-    ICAL_HEADING_MAX_CHARS, ICAL_LINE_MAX, NAME_MAX,
+    ICAL_DESC_LINE_MAX, ICAL_HEADING_MAX, ICAL_LINE_MAX, NAME_MAX,
 };
-use crate::core::bytes::truncate_utf8;
-use crate::core::civil::local_to_utc;
+use crate::core::bytes::{find, find_line_end, truncate_utf8};
+use crate::core::civil::{local_to_utc, Zone, SECS_PER_DAY, SECS_PER_HOUR, SECS_PER_MIN};
+use crate::core::hash::body_hash;
+use crate::schedule::timezone::TimeZones;
 
 const LOCATION_PLACEHOLDERS: [&str; 5] = ["tba", "tbd", "t.b.d.", "tba.", "tbd."];
 const DATE_LEN: usize = 8;
 const DATETIME_LEN: usize = 15;
 const TIME_START: usize = 9;
+const DAYS_PER_WEEK: i64 = 7;
+/// Longest property name in `Prop::of`.
+const PROPERTY_MAX: usize = 11;
+/// Part of a line that holds a link.
+const LINK: &[u8] = b"://";
 
 /// \brief One parsed VEVENT.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -35,13 +41,75 @@ struct Partial {
     ev: IcalEvent,
     start: Option<i64>,
     end: Option<i64>,
+    duration: Option<i64>,
+}
+
+/// \brief Property the parser reads; the lines of all others are skipped unread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prop {
+    Begin,
+    End,
+    Uid,
+    Summary,
+    Location,
+    Description,
+    Categories,
+    Start,
+    EndTime,
+    Duration,
+    /// Read inside a time zone only.
+    TimeZone,
+}
+
+impl Prop {
+    fn of(name: &[u8]) -> Option<Self> {
+        Some(match name {
+            b"BEGIN" => Self::Begin,
+            b"END" => Self::End,
+            b"UID" => Self::Uid,
+            b"SUMMARY" => Self::Summary,
+            b"LOCATION" => Self::Location,
+            b"DESCRIPTION" => Self::Description,
+            b"CATEGORIES" => Self::Categories,
+            b"DTSTART" => Self::Start,
+            b"DTEND" => Self::EndTime,
+            b"DURATION" => Self::Duration,
+            b"TZID" | b"TZOFFSETTO" | b"RDATE" | b"RRULE" => Self::TimeZone,
+            _ if name.iter().any(u8::is_ascii_lowercase) => {
+                return Self::of(&name.to_ascii_uppercase());
+            }
+            _ => return None,
+        })
+    }
+
+    /// \brief Bytes of the line that are kept.
+    fn line_max(self) -> usize {
+        match self {
+            Self::Description => ICAL_DESC_LINE_MAX,
+            _ => ICAL_LINE_MAX,
+        }
+    }
+}
+
+/// \brief What happens to the text of the pending line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Take {
+    /// The property name is not complete yet.
+    Undecided,
+    Keep(Prop),
+    Skip,
 }
 
 /// \brief Incremental parser; holds one pending unfolded line and the open event.
 pub struct IcalParser {
     desc_max: usize,
-    offset_s: i32,
+    zone: Zone,
+    zones: TimeZones,
+    /// UTC offset of the last time that named a zone of the calendar.
+    offset_s: Option<i32>,
+    hash: u64,
     line: Vec<u8>,
+    take: Take,
     at_line_start: bool,
     cur: Option<Partial>,
     sub_depth: u32,
@@ -52,12 +120,18 @@ pub struct IcalParser {
 }
 
 impl IcalParser {
-    /// \brief Create a parser; descriptions are cut to `desc_max` bytes, floating times use `offset_s`.
-    pub fn new(desc_max: usize, offset_s: i32) -> Self {
+    /// \brief Create a parser; descriptions are cut to `desc_max` bytes. `zone` holds for times without a zone of
+    ///        their own, an event with a date only starts when that day begins. `hash` is continued over the lines
+    ///        that are read.
+    pub fn new(desc_max: usize, zone: Zone, hash: u64) -> Self {
         Self {
             desc_max,
-            offset_s,
+            zone,
+            zones: TimeZones::default(),
+            offset_s: None,
+            hash,
             line: Vec::new(),
+            take: Take::Undecided,
             at_line_start: true,
             cur: None,
             sub_depth: 0,
@@ -71,13 +145,81 @@ impl IcalParser {
     pub fn feed(&mut self, chunk: &[u8], out: &mut dyn FnMut(IcalEvent)) {
         let mut rest = chunk;
         while !rest.is_empty() {
-            let end = memchr2(b'\r', b'\n', rest).unwrap_or(rest.len());
-            self.text(&rest[..end], out);
-            if rest.get(end) == Some(&b'\n') {
-                self.at_line_start = true;
+            if self.take == Take::Skip {
+                rest = self.skip(rest);
+                continue;
             }
-            rest = rest.get(end + 1..).unwrap_or_default();
+            if self.at_line_start && !matches!(rest[0], b' ' | b'\t' | b'\r' | b'\n') {
+                self.flush(out);
+                match take_of(&rest[..rest.len().min(PROPERTY_MAX + 1)]) {
+                    Take::Skip => {
+                        self.take = Take::Skip;
+                        self.at_line_start = false;
+                        continue;
+                    }
+                    Take::Keep(prop) => {
+                        if let Some(end) = whole_line(rest, prop.line_max()) {
+                            let line = &rest[..end];
+                            let line = line.strip_suffix(b"\r").unwrap_or(line);
+                            self.handle_line(prop, line, out);
+                            rest = &rest[end + 1..];
+                            continue;
+                        }
+                    }
+                    Take::Undecided => {}
+                }
+            }
+            if let Take::Keep(prop) = self.take {
+                rest = self.folds(rest, prop.line_max());
+                if rest.is_empty() {
+                    return;
+                }
+            }
+            let end = find(b'\n', rest);
+            let line = &rest[..end.unwrap_or(rest.len())];
+            self.text(line.strip_suffix(b"\r").unwrap_or(line), out);
+            self.at_line_start |= end.is_some();
+            rest = end.map_or(&[], |end| &rest[end + 1..]);
         }
+    }
+
+    /// \brief Append the whole folds `rest` begins with to the pending line while it is shorter than `max` bytes;
+    ///        returns what follows them.
+    fn folds<'a>(&mut self, mut rest: &'a [u8], max: usize) -> &'a [u8] {
+        while self.at_line_start && matches!(rest.first(), Some(b' ' | b'\t')) {
+            let Some(end) = find(b'\n', rest).filter(|end| self.line.len() + end < max) else {
+                break;
+            };
+            let text = &rest[1..end];
+            self.line
+                .extend_from_slice(text.strip_suffix(b"\r").unwrap_or(text));
+            rest = &rest[end + 1..];
+        }
+        rest
+    }
+
+    /// \brief Drop the text of a skipped line with its folds; returns what follows it.
+    fn skip<'a>(&mut self, rest: &'a [u8]) -> &'a [u8] {
+        let folded = |s: &[u8]| {
+            s.first()
+                .is_none_or(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n'))
+        };
+        let mut at = 0;
+        if !(self.at_line_start && !folded(rest)) {
+            loop {
+                let Some(i) = find_line_end(&rest[at..]) else {
+                    self.at_line_start = rest.last() == Some(&b'\n');
+                    return &[];
+                };
+                at += i;
+                if !folded(&rest[at..]) {
+                    break;
+                }
+            }
+        }
+        self.at_line_start = true;
+        self.take = Take::Undecided;
+        &rest[at..]
     }
 
     /// \brief Append `text`, which holds no line break, to the pending line; at a line start it continues the
@@ -94,8 +236,36 @@ impl IcalParser {
                 self.flush(out);
             }
         }
-        let room = ICAL_LINE_MAX - self.line.len();
-        self.line.extend_from_slice(&text[..text.len().min(room)]);
+        if self.take == Take::Undecided {
+            let need = (PROPERTY_MAX + 1).saturating_sub(self.line.len());
+            let (head, tail) = text.split_at(need.min(text.len()));
+            self.line.extend_from_slice(head);
+            text = tail;
+            self.take = take_of(&self.line);
+        }
+        match self.take {
+            Take::Keep(prop) => {
+                let max = prop.line_max();
+                let room = max.saturating_sub(self.line.len());
+                self.line.extend_from_slice(&text[..text.len().min(room)]);
+                if self.line.len() >= max && prop == Prop::Description {
+                    self.flush(out);
+                    self.take = Take::Skip;
+                }
+            }
+            Take::Skip => self.line.clear(),
+            Take::Undecided => {}
+        }
+    }
+
+    /// \brief Hash over the lines read so far, continued from the one given to `new`.
+    pub fn hash(&self) -> u64 {
+        self.hash
+    }
+
+    /// \brief UTC offset of the calendar's own time zone, when its events name one.
+    pub fn offset_s(&self) -> Option<i32> {
+        self.offset_s
     }
 
     /// \brief Whether `BEGIN:VCALENDAR` was seen, i.e. the body is an iCal calendar.
@@ -114,31 +284,40 @@ impl IcalParser {
     }
 
     fn flush(&mut self, out: &mut dyn FnMut(IcalEvent)) {
-        if self.line.is_empty() {
+        let take = core::mem::replace(&mut self.take, Take::Undecided);
+        let Take::Keep(prop) = take else {
+            self.line.clear();
             return;
-        }
+        };
         let line = core::mem::take(&mut self.line);
-        self.handle_line(&line, out);
+        self.handle_line(prop, &line, out);
         self.line = line;
         self.line.clear();
     }
 
-    fn handle_line(&mut self, line: &[u8], out: &mut dyn FnMut(IcalEvent)) {
-        let Some((head, value)) = split_property(line) else {
+    fn handle_line(&mut self, prop: Prop, line: &[u8], out: &mut dyn FnMut(IcalEvent)) {
+        let Some(name_end) = name_end(line) else {
             return;
         };
-        let name_end = head.iter().position(|&c| c == b';').unwrap_or(head.len());
-        let name = &head[..name_end];
+        self.hash = body_hash(self.hash, line);
+        let (name, rest) = line.split_at(name_end);
+        let Some((params, value)) = split_property(rest) else {
+            return;
+        };
+        if prop == Prop::Description {
+            if let Some(p) = self.cur.as_mut().filter(|_| self.sub_depth == 0) {
+                p.ev.description = description(value, self.desc_max);
+            }
+            return;
+        }
         let value = lossy(value);
-        let kind = value.trim();
-        let (is_begin, is_end) = (
-            name.eq_ignore_ascii_case(b"BEGIN"),
-            name.eq_ignore_ascii_case(b"END"),
-        );
+        let (is_begin, is_end) = (prop == Prop::Begin, prop == Prop::End);
+        let kind = if is_begin || is_end { value.trim() } else { "" };
         if (is_begin || is_end) && kind.eq_ignore_ascii_case("VCALENDAR") {
             let discarded = self.cur.take().is_some();
             self.sub_depth = 0;
             self.outer_depth = 0;
+            self.zones.close();
             self.calendar_seen |= is_begin;
             self.complete = is_end && !discarded;
             return;
@@ -151,11 +330,13 @@ impl IcalParser {
                 self.sub_depth = 0;
             } else {
                 self.outer_depth += 1;
+                self.zones.begin(kind);
             }
             return;
         }
         if is_end {
             if self.cur.is_none() {
+                self.zones.end(kind);
                 self.outer_depth = self.outer_depth.saturating_sub(1);
             } else if self.sub_depth > 0 {
                 self.sub_depth -= 1;
@@ -169,28 +350,44 @@ impl IcalParser {
         if self.sub_depth > 0 {
             return;
         }
-        let offset_s = self.offset_s;
+        let time = if self.cur.is_some() && matches!(prop, Prop::Start | Prop::EndTime) {
+            self.time(params, &value)
+        } else {
+            None
+        };
         let Some(p) = self.cur.as_mut() else {
+            self.zones.property(name, &value);
             return;
         };
-        let is = |key: &[u8]| name.eq_ignore_ascii_case(key);
-        if is(b"UID") {
-            p.ev.uid = unescape(&value);
-        } else if is(b"SUMMARY") {
-            p.ev.summary = unescape(&value);
-        } else if is(b"LOCATION") {
-            p.ev.location = unescape(&value);
-        } else if is(b"DESCRIPTION") {
-            p.ev.description = unescape(&value);
-        } else if is(b"CATEGORIES") {
-            for c in split_categories(&value) {
-                add_category(&mut p.ev.categories, c);
+        match prop {
+            Prop::Uid => p.ev.uid = unescape(&value),
+            Prop::Summary => p.ev.summary = unescape(&value),
+            Prop::Location => p.ev.location = unescape(&value),
+            Prop::Categories => {
+                for c in split_categories(&value) {
+                    add_category(&mut p.ev.categories, c);
+                }
             }
-        } else if is(b"DTSTART") {
-            p.start = parse_time(&value, offset_s);
-        } else if is(b"DTEND") {
-            p.end = parse_time(&value, offset_s);
+            Prop::Start => p.start = time,
+            Prop::EndTime => p.end = time,
+            Prop::Duration => p.duration = parse_duration(&value),
+            Prop::Description | Prop::Begin | Prop::End | Prop::TimeZone => {}
         }
+    }
+
+    /// \brief UTC time of a DTSTART or DTEND value with its parameters.
+    fn time(&mut self, params: &[u8], value: &str) -> Option<i64> {
+        let t = parse_time(value)?;
+        if t.utc {
+            return Some(t.local);
+        }
+        if t.date_only {
+            let begin = i64::from(self.zone.cutoff_h) * SECS_PER_HOUR;
+            return Some(t.local + begin - i64::from(self.zone.offset_s));
+        }
+        let named = tzid(params).and_then(|id| self.zones.offset_at(id, t.local));
+        self.offset_s = named.or(self.offset_s);
+        Some(t.local - i64::from(named.unwrap_or(self.zone.offset_s)))
     }
 
     fn emit(&self, p: Partial, out: &mut dyn FnMut(IcalEvent)) {
@@ -199,7 +396,8 @@ impl IcalParser {
         };
         let mut ev = p.ev;
         ev.start = start;
-        ev.end = p.end.unwrap_or(start + ICAL_DEFAULT_DURATION_S);
+        let duration = p.duration.unwrap_or(ICAL_DEFAULT_DURATION_S);
+        ev.end = p.end.unwrap_or_else(|| start.saturating_add(duration));
         let loc = ev.location.trim();
         if LOCATION_PLACEHOLDERS
             .iter()
@@ -207,9 +405,38 @@ impl IcalParser {
         {
             ev.location.clear();
         }
-        ev.description = clean_description(&ev.description, self.desc_max);
         out(ev);
     }
+}
+
+/// \brief End of the line `rest` starts with, when it is not longer than `max` and `rest` shows that no fold follows.
+fn whole_line(rest: &[u8], max: usize) -> Option<usize> {
+    let end = find(b'\n', &rest[..rest.len().min(max)])?;
+    let next = rest.get(end + 1)?;
+    (!matches!(next, b' ' | b'\t' | b'\r' | b'\n')).then_some(end)
+}
+
+/// \brief What happens to the line that begins with `line`.
+fn take_of(line: &[u8]) -> Take {
+    match name_end(line) {
+        Some(end) => Prop::of(&line[..end]).map_or(Take::Skip, Take::Keep),
+        None if line.len() > PROPERTY_MAX => Take::Skip,
+        None => Take::Undecided,
+    }
+}
+
+fn name_end(line: &[u8]) -> Option<usize> {
+    line.iter().position(|c| matches!(c, b':' | b';'))
+}
+
+/// \brief Value of the TZID parameter in `;NAME=value;...`.
+fn tzid(params: &[u8]) -> Option<&str> {
+    const TZID: &[u8] = b"TZID=";
+    let value = params.split(|&c| c == b';').find_map(|p| {
+        let (name, value) = p.split_at_checked(TZID.len())?;
+        name.eq_ignore_ascii_case(TZID).then_some(value)
+    })?;
+    Some(core::str::from_utf8(value).ok()?.trim_matches('"'))
 }
 
 /// \brief Split a content line at the first colon outside double quotes.
@@ -231,19 +458,30 @@ fn lossy(b: &[u8]) -> Cow<'_, str> {
 }
 
 fn unescape(s: &str) -> String {
+    let Some(first) = find(b'\\', s.as_bytes()) else {
+        return String::from(s);
+    };
     let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(i) = memchr(b'\\', rest.as_bytes()) {
-        out.push_str(&rest[..i]);
-        let mut it = rest[i + 1..].chars();
-        match it.next() {
-            Some('n' | 'N') => out.push('\n'),
-            Some(o) => out.push(o),
-            None => {}
+    let mut from = 0;
+    let mut at = first;
+    while let Some(c) = s[at + 1..].chars().next() {
+        out.push_str(&s[from..at]);
+        // The character after the backslash stays as it is, except for a line break.
+        from = at + 1;
+        if matches!(c, 'n' | 'N') {
+            out.push('\n');
+            from += 1;
         }
-        rest = it.as_str();
+        let next = at + 1 + c.len_utf8();
+        match find(b'\\', &s.as_bytes()[next..]) {
+            Some(i) => at = next + i,
+            None => {
+                out.push_str(&s[from..]);
+                return out;
+            }
+        }
     }
-    out.push_str(rest);
+    out.push_str(&s[from..at]);
     out
 }
 
@@ -263,44 +501,62 @@ fn add_category(list: &mut Vec<String>, mut c: String) {
     }
 }
 
+/// \brief The categories of a CATEGORIES value; escaped commas do not separate.
 fn split_categories(s: &str) -> Vec<String> {
     let mut parts = Vec::new();
-    let mut cur = String::new();
-    let mut it = s.chars();
-    while let Some(c) = it.next() {
-        match c {
-            ',' => parts.push(core::mem::take(&mut cur)),
-            '\\' => {
-                cur.push('\\');
-                if let Some(o) = it.next() {
-                    cur.push(o);
-                }
-            }
-            _ => cur.push(c),
+    let mut push = |part: &str| {
+        let part = unescape(part);
+        let part = part.trim();
+        if !part.is_empty() {
+            parts.push(String::from(part));
+        }
+    };
+    let (mut from, mut at) = (0, 0);
+    while let Some(i) = s
+        .get(at..)
+        .and_then(|rest| rest.bytes().position(|b| matches!(b, b',' | b'\\')))
+    {
+        if s.as_bytes()[at + i] == b',' {
+            push(&s[from..at + i]);
+            from = at + i + 1;
+            at = from;
+        } else {
+            // Skip the backslash and the ASCII character it escapes.
+            at += i
+                + 1
+                + usize::from(matches!(s.as_bytes().get(at + i + 1), Some(c) if c.is_ascii()));
         }
     }
-    parts.push(cur);
+    push(&s[from..]);
     parts
-        .iter()
-        .map(|p| unescape(p).trim().into())
-        .filter(|p: &String| !p.is_empty())
-        .collect()
 }
 
-fn digits(b: &[u8]) -> Option<u32> {
+pub(super) fn digits(b: &[u8]) -> Option<u32> {
     b.iter().try_fold(0u32, |acc, &c| {
         c.is_ascii_digit().then(|| acc * 10 + u32::from(c - b'0'))
     })
 }
 
-/// \brief Parse `YYYYMMDD` or `YYYYMMDDTHHMMSS[Z]` into a UTC epoch.
-fn parse_time(v: &str, offset_s: i32) -> Option<i64> {
+/// \brief A parsed date or date and time.
+pub(super) struct Time {
+    /// Seconds since 1970 as if the written time were UTC.
+    pub local: i64,
+    pub utc: bool,
+    pub date_only: bool,
+}
+
+/// \brief Parse `YYYYMMDD` or `YYYYMMDDTHHMMSS[Z]`.
+pub(super) fn parse_time(v: &str) -> Option<Time> {
     let b = v.trim().as_bytes();
     let y = digits(b.get(0..4)?)? as i32;
     let mo = digits(b.get(4..6)?)? as u8;
     let d = digits(b.get(6..DATE_LEN)?)? as u8;
     if b.len() == DATE_LEN {
-        return Some(local_to_utc(y, mo, d, 0, 0, offset_s));
+        return Some(Time {
+            local: local_to_utc(y, mo, d, 0, 0, 0),
+            utc: false,
+            date_only: true,
+        });
     }
     if b.len() < DATETIME_LEN || b[DATE_LEN] != b'T' {
         return None;
@@ -308,27 +564,75 @@ fn parse_time(v: &str, offset_s: i32) -> Option<i64> {
     let hh = digits(&b[TIME_START..TIME_START + 2])? as u8;
     let mm = digits(&b[TIME_START + 2..TIME_START + 4])? as u8;
     let ss = digits(&b[TIME_START + 4..DATETIME_LEN])?;
-    let off = if b.get(DATETIME_LEN) == Some(&b'Z') {
-        0
-    } else {
-        offset_s
-    };
-    Some(local_to_utc(y, mo, d, hh, mm, off) + i64::from(ss))
+    Some(Time {
+        local: local_to_utc(y, mo, d, hh, mm, 0) + i64::from(ss),
+        utc: b.get(DATETIME_LEN) == Some(&b'Z'),
+        date_only: false,
+    })
 }
 
-/// \brief Drop the hub link preamble, then cut to `max` bytes on a char boundary.
-fn clean_description(desc: &str, max: usize) -> String {
-    let mut text = desc;
-    if let Some((first, rest)) = desc.split_once('\n') {
-        if (rest.is_empty() || rest.starts_with('\n')) && first.contains("://") {
-            text = rest.get(1..).unwrap_or_default();
-            let (heading, body) = text.split_once('\n').unwrap_or((text, ""));
-            if heading.ends_with(':') && heading.chars().count() < ICAL_HEADING_MAX_CHARS {
-                text = body;
-            }
+/// \brief Seconds of a positive RFC 5545 duration, for example `PT1H30M` or `P1D`.
+fn parse_duration(v: &str) -> Option<i64> {
+    let mut rest = v.trim().trim_start_matches('+').strip_prefix('P')?;
+    let mut secs = 0i64;
+    while !rest.is_empty() {
+        if let Some(time) = rest.strip_prefix('T') {
+            rest = time;
+            continue;
+        }
+        let end = rest.find(|c: char| !c.is_ascii_digit())?;
+        let n: i64 = rest[..end].parse().ok()?;
+        let unit = match rest.as_bytes()[end] {
+            b'W' => DAYS_PER_WEEK * SECS_PER_DAY,
+            b'D' => SECS_PER_DAY,
+            b'H' => SECS_PER_HOUR,
+            b'M' => SECS_PER_MIN,
+            b'S' => 1,
+            _ => return None,
+        };
+        secs = secs.checked_add(n.checked_mul(unit)?)?;
+        rest = rest.get(end + 1..)?;
+    }
+    Some(secs)
+}
+
+/// \brief Position of the next escaped line break in an escaped text.
+fn escaped_break(raw: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        at += find(b'\\', &raw[at..])?;
+        match raw.get(at + 1)? {
+            b'n' | b'N' => return Some(at),
+            _ => at += 2,
         }
     }
-    String::from(truncate_utf8(text, max))
+}
+
+/// \brief Text of a DESCRIPTION value without the hub's link preamble, a block of lines with a link each, cut to
+///        `max` bytes on a char boundary.
+fn description(raw: &[u8], max: usize) -> String {
+    const BREAK: usize = 2;
+    let mut links = 0;
+    while let Some(end) = escaped_break(&raw[links..]) {
+        let line = &raw[links..links + end];
+        if !line.windows(LINK.len()).any(|w| w == LINK) {
+            break;
+        }
+        links += end + BREAK;
+    }
+    let mut text = raw;
+    if links > 0 && matches!(raw[links..], [b'\\', b'n' | b'N', ..]) {
+        text = &raw[links + BREAK..];
+        let head = &text[..text.len().min(ICAL_HEADING_MAX)];
+        if let Some(end) = escaped_break(head).filter(|&end| head[..end].ends_with(b":")) {
+            text = &text[end + BREAK..];
+        }
+    }
+    // The escapes in the text shorten it.
+    let text = &text[..text.len().min(max + max / 4)];
+    let mut text = unescape(&lossy(text));
+    text.truncate(truncate_utf8(&text, max).len());
+    text
 }
 
 #[cfg(test)]
@@ -363,8 +667,15 @@ mod tests {
 
     const TBA_LOC: &str = "BEGIN:VEVENT\nDTSTART:20261227T100000Z\nLOCATION: TBA \nEND:VEVENT\n";
 
+    fn zone(offset_s: i32) -> Zone {
+        Zone {
+            offset_s,
+            cutoff_h: 6,
+        }
+    }
+
     fn run(chunks: &[&[u8]], desc_max: usize, offset: i32) -> Vec<IcalEvent> {
-        let mut p = IcalParser::new(desc_max, offset);
+        let mut p = IcalParser::new(desc_max, zone(offset), 0);
         let mut v = Vec::new();
         for c in chunks {
             p.feed(c, &mut |e| v.push(e));
@@ -448,7 +759,7 @@ mod tests {
         assert_eq!(ev.len(), 2);
         assert_eq!(ev[0].start, 1_798_365_600);
         assert_eq!(ev[0].end, 1_798_365_600 + 1800);
-        assert_eq!(ev[1].start, 1_798_365_600 - 10 * 3600 - 3600);
+        assert_eq!(ev[1].start, 1_798_365_600 - 5 * 3600, "when the day begins");
     }
 
     #[test]
@@ -474,7 +785,7 @@ mod tests {
     #[test]
     fn complete_only_after_end_of_calendar() {
         let done = |s: &str| {
-            let mut p = IcalParser::new(100, 0);
+            let mut p = IcalParser::new(100, zone(0), 0);
             p.feed(s.as_bytes(), &mut |_| {});
             p.finish(&mut |_| {});
             p.complete()
@@ -488,7 +799,7 @@ mod tests {
     }
 
     fn done(s: &str) -> bool {
-        let mut p = IcalParser::new(100, 0);
+        let mut p = IcalParser::new(100, zone(0), 0);
         p.feed(s.as_bytes(), &mut |_| {});
         p.finish(&mut |_| {});
         p.complete()
@@ -631,7 +942,7 @@ mod tests {
     #[test]
     fn calendar_seen_only_with_begin() {
         let seen = |s: &str| {
-            let mut p = IcalParser::new(100, 0);
+            let mut p = IcalParser::new(100, zone(0), 0);
             p.feed(s.as_bytes(), &mut |_| {});
             p.finish(&mut |_| {});
             p.calendar_seen()
@@ -645,5 +956,88 @@ mod tests {
     fn end_calendar_trailing_whitespace() {
         assert!(done("BEGIN:VCALENDAR\nEND:VCALENDAR  \r\n"));
         assert!(done("BEGIN:VCALENDAR\r\nEND:VCALENDAR \t"));
+    }
+
+    #[test]
+    fn duration_sets_the_end() {
+        for (value, want) in [
+            ("PT2H", 7200),
+            ("PT1H30M", 5400),
+            ("P1DT1S", 86_401),
+            ("P1W", 604_800),
+            ("+PT5M", 300),
+            ("PTX", ICAL_DEFAULT_DURATION_S),
+            ("-PT5M", ICAL_DEFAULT_DURATION_S),
+        ] {
+            let ev = parse_all(&alloc::format!(
+                "BEGIN:VEVENT\nDTSTART:20260713T150000Z\nDURATION:{value}\nEND:VEVENT\n"
+            ));
+            assert_eq!(ev[0].end - ev[0].start, want, "{value}");
+        }
+    }
+
+    #[test]
+    fn long_descriptions_are_read_only_as_far_as_they_are_kept() {
+        let folded = "\r\n word word word".repeat(1000);
+        let s = alloc::format!(
+            "BEGIN:VEVENT\r\nDTSTART:20261227T100000Z\r\nDESCRIPTION:begin{folded}\r\n\
+             LOCATION:room\r\nURL:https://x{folded}\r\nSUMMARY:after\r\nEND:VEVENT\r\n"
+        );
+        let all = parse_all(&s);
+        assert_eq!(all[0].location, "room");
+        assert_eq!(all[0].summary, "after");
+        assert_eq!(all[0].description.len(), 280);
+        for at in (1..s.len()).step_by(7) {
+            assert_eq!(parse_split(&s, at), all, "split {at}");
+        }
+    }
+
+    #[test]
+    fn hash_ignores_what_is_not_read() {
+        let hash = |s: &str| {
+            let mut p = IcalParser::new(100, zone(0), 0);
+            p.feed(s.as_bytes(), &mut |_| {});
+            p.finish(&mut |_| {});
+            p.hash()
+        };
+        let with =
+            |stamp: &str| FIXTURE.replace("UID:", &alloc::format!("DTSTAMP:{stamp}\r\nUID:"));
+        assert_eq!(
+            hash(&with("20261227T000000Z")),
+            hash(&with("20261228T000000Z"))
+        );
+        assert_ne!(hash(FIXTURE), hash(&FIXTURE.replace("access", "inspect")));
+    }
+
+    #[test]
+    fn two_link_lines_are_dropped() {
+        let ev = parse_all(
+            "BEGIN:VEVENT\nDTSTART:20261227T100000Z\nDESCRIPTION:Full details: https://a\\nc3nav: https://b\\n\\nDescription:\\nBody\nEND:VEVENT\n",
+        );
+        assert_eq!(ev[0].description, "Body");
+    }
+
+    #[test]
+    fn times_follow_the_zone_of_the_calendar() {
+        let s = "BEGIN:VCALENDAR\nBEGIN:VTIMEZONE\nTZID:Poland\n\
+                 BEGIN:STANDARD\nDTSTART:20251026T030000\nRDATE:20261025T030000\nTZOFFSETTO:+0100\nEND:STANDARD\n\
+                 BEGIN:DAYLIGHT\nDTSTART:20260329T030000\nTZOFFSETTO:+0200\nEND:DAYLIGHT\nEND:VTIMEZONE\n\
+                 BEGIN:VEVENT\nDTSTART;TZID=Poland:20260713T083000\nEND:VEVENT\n\
+                 BEGIN:VEVENT\nDTSTART;TZID=\"Poland\":20261227T083000\nEND:VEVENT\n\
+                 BEGIN:VEVENT\nDTSTART;TZID=Other:20261227T083000\nEND:VEVENT\nEND:VCALENDAR\n";
+        let mut p = IcalParser::new(100, zone(0), 0);
+        let mut starts = Vec::new();
+        p.feed(s.as_bytes(), &mut |e| starts.push(e.start));
+        let utc = |h: i64, m: i64| (h * 60 + m) * 60;
+        let day = |m, d| local_to_utc(2026, m, d, 0, 0, 0);
+        assert_eq!(
+            starts,
+            vec![
+                day(7, 13) + utc(6, 30),
+                day(12, 27) + utc(7, 30),
+                day(12, 27) + utc(8, 30)
+            ]
+        );
+        assert_eq!(p.offset_s(), Some(3600));
     }
 }

@@ -169,13 +169,18 @@ pub fn label(tr: &dyn Tr, s: &Schedule, i: usize, offset_s: i32) -> String {
 }
 
 /// \brief One change per book entry, in book order, after the schedule was replaced. An event missing in a partial
-/// schedule keeps its alarm.
-pub fn after_sync(book: &AlarmBook, s: &Schedule, now: i64) -> Vec<AlarmChange> {
+/// schedule, or in one that was loaded without all feeds (`keep_missing`), keeps its alarm.
+pub fn after_sync(
+    book: &AlarmBook,
+    s: &Schedule,
+    keep_missing: bool,
+    now: i64,
+) -> Vec<AlarmChange> {
     book.entries
         .iter()
         .map(|entry| {
             let Some(idx) = s.events.iter().position(|e| e.key == entry.key) else {
-                return if s.partial {
+                return if s.partial || keep_missing {
                     AlarmChange::Keep
                 } else {
                     AlarmChange::Remove(*entry)
@@ -244,7 +249,7 @@ mod tests {
     }
 
     fn sched(evs: Vec<IcalEvent>) -> Schedule {
-        let mut b = ScheduleBuilder::new(2026);
+        let mut b = ScheduleBuilder::new(0);
         for e in evs {
             b.add(e, 0);
         }
@@ -350,7 +355,7 @@ mod tests {
         let kb = key_b();
         let book = book_with(kb, 10, 7, at(15, 0) - 600);
         let moved = sched(vec![ev("b", "Talk B", "fork", at(15, 30))]);
-        let ch = after_sync(&book, &moved, 0);
+        let ch = after_sync(&book, &moved, false, 0);
         assert!(
             matches!(&ch[..], [AlarmChange::Move { idx: 0, entry }] if entry.travel_min == 10 && entry.id == 7)
         );
@@ -360,7 +365,7 @@ mod tests {
     fn unchanged_event_keeps_alarm() {
         let book = book_with(key_b(), 10, 7, at(15, 0) - 600);
         assert!(matches!(
-            &after_sync(&book, &fixture(), 0)[..],
+            &after_sync(&book, &fixture(), false, 0)[..],
             [AlarmChange::Keep]
         ));
     }
@@ -370,7 +375,7 @@ mod tests {
         let s = sched(vec![ev("a", "Talk A", "fork", at(14, 0))]);
         let book = book_with(key_b(), 10, 7, at(15, 0) - 600);
         assert!(matches!(
-            &after_sync(&book, &s, 0)[..],
+            &after_sync(&book, &s, false, 0)[..],
             [AlarmChange::Remove(_)]
         ));
     }
@@ -384,12 +389,12 @@ mod tests {
         };
         let missing = partial(vec![ev("a", "Talk A", "fork", at(14, 0))]);
         assert!(matches!(
-            &after_sync(&book, &missing, 0)[..],
+            &after_sync(&book, &missing, false, 0)[..],
             [AlarmChange::Keep]
         ));
         let moved = partial(vec![ev("b", "Talk B", "fork", at(15, 30))]);
         assert!(matches!(
-            &after_sync(&book, &moved, 0)[..],
+            &after_sync(&book, &moved, false, 0)[..],
             [AlarmChange::Move { .. }]
         ));
     }
@@ -399,7 +404,7 @@ mod tests {
         let book = book_with(key_b(), 10, 7, at(15, 0) - 600);
         let now = at(15, 0) - 600;
         assert!(matches!(
-            &after_sync(&book, &fixture(), now)[..],
+            &after_sync(&book, &fixture(), false, now)[..],
             [AlarmChange::Remove(_)]
         ));
     }

@@ -34,7 +34,9 @@ pub extern "C" fn plugin_on_enter() -> i32 {
 }
 ```
 
-`plugin_main!()` expands to the two API-level exports that the host checks at load time. It also
+`plugin_main!()` expands to the three API-level exports that the host checks at load time. They
+return the `host_api_level_min` of the `meta.json` next to `Cargo.toml`; a missing or malformed level,
+or one newer than the SDK, is a compile error. It also
 fails the build unless the same module defines the four required lifecycle exports with the type
 the host checks at load (`extern "C" fn() -> i32`).
 

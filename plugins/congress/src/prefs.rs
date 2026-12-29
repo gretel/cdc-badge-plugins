@@ -46,6 +46,13 @@ mod host {
         })
     }
 
+    /// \brief Log a failed write or removal that the caller can live without.
+    pub fn warn_err(what: &str, r: Result<()>) {
+        if let Err(e) = r {
+            log::warn(TAG, &format!("{what}: {e:?}"));
+        }
+    }
+
     /// \brief NVS integer `key`; `None` when missing or unreadable.
     pub fn get_u32(key: &str) -> Option<u32> {
         or_log(key, nvs::get_u32(key))
@@ -76,7 +83,7 @@ mod host {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use host::{erase, get_str, get_u32, or_log, read_blob, rmem_text, setting};
+pub use host::{erase, get_str, get_u32, or_log, read_blob, rmem_text, setting, warn_err};
 
 #[cfg(test)]
 mod tests {

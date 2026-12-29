@@ -211,7 +211,10 @@ mod tests {
     fn words_wrap_at_spaces() {
         let mut s = Screen::new(12);
         s.write_words("[Verbindung fehlgeschlagen: Server]");
-        assert_eq!(s.visible(4), vec!["[Verbindung", "fehlgeschlag", "en: Server]"]);
+        assert_eq!(
+            s.visible(4),
+            vec!["[Verbindung", "fehlgeschlag", "en: Server]"]
+        );
         let mut s = Screen::new(10);
         s.write(b"ab");
         s.write_words("cd efgh ijk");

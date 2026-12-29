@@ -27,6 +27,9 @@ jobs:
             python3 tools/validate_manifest.py "$m"
           done
 
+      - name: Validate conferences.json
+        run: python3 tools/validate_conferences.py conferences.json
+
       - name: Compare sdk/host_api.h with the firmware header
         run: |
           set -euo pipefail

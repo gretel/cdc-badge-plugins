@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "conferences": [
+    {
+      "id": "40c3",
+      "name": "40C3",
+      "year": 2026,
+      "start": "2026-12-27",
+      "end": "2026-12-30",
+      "timezone": "Europe/Berlin",
+      "utc_offset_min": 60,
+      "day_cut_hour": 6,
+      "format": "ical",
+      "url": "https://api.events.ccc.de/congress/2026/ical/events/?kind=official",
+      "extra_feeds": [
+        {
+          "label": "Assemblies",
+          "url": "https://api.events.ccc.de/congress/2026/ical/events/?kind=assembly",
+          "default": true
+        },
+        {
+          "label": "Self-organized",
+          "url": "https://api.events.ccc.de/congress/2026/ical/events/?kind=sos",
+          "default": true
+        },
+        {
+          "label": "Lightning talks",
+          "url": "https://api.events.ccc.de/congress/2026/ical/events/?kind=lightning",
+          "default": true
+        }
+      ],
+      "flags": ["congress"],
+      "checked": "2026-12-29"
+    },
+    {
+      "id": "fosdem-2027",
+      "name": "FOSDEM 2027",
+      "year": 2027,
+      "start": "2027-01-30",
+      "end": "2027-01-31",
+      "timezone": "Europe/Brussels",
+      "utc_offset_min": 60,
+      "day_cut_hour": 6,
+      "format": "ical",
+      "url": "https://fosdem.org/2027/schedule/ical",
+      "flags": ["range"],
+      "credit": "FOSDEM, CC BY 4.0",
+      "checked": "2026-12-29"
+    }
+  ]
+}

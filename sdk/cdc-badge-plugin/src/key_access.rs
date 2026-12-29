@@ -363,7 +363,8 @@ impl TotpEntry {
     ///        parameters `secret` (required), `issuer`, `digits`, `period`
     ///        and `algorithm`.
     /// \return `Err(Error::InvalidArg)` for another scheme or type (HOTP),
-    ///         a missing secret or a malformed field.
+    ///         a missing secret, a malformed field or a control character in
+    ///         the label or issuer.
     pub fn from_otpauth(uri: &str) -> Result<Self> {
         const PREFIX: &str = "otpauth://totp/";
         let head = uri.get(..PREFIX.len()).ok_or(Error::InvalidArg)?;
@@ -385,16 +386,26 @@ impl TotpEntry {
             period: 0,
             algorithm: TotpAlgo::Sha1,
         };
+        if let Err(e) = entry.read_query(query, &mut issuer) {
+            wipe(core::mem::take(&mut entry.secret).into_bytes());
+            return Err(e);
+        }
+        entry.issuer = issuer;
+        Ok(entry)
+    }
+
+    /// Takes the parameters of an `otpauth` URI and checks the entry.
+    fn read_query(&mut self, query: &str, issuer: &mut String) -> Result<()> {
         for pair in query.split('&').filter(|p| !p.is_empty()) {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
             let value = percent_decode(value)?;
             match key.to_ascii_lowercase().as_str() {
-                "secret" => entry.secret = value,
-                "issuer" => issuer = value,
-                "digits" => entry.digits = value.parse().map_err(|_| Error::InvalidArg)?,
-                "period" => entry.period = value.parse().map_err(|_| Error::InvalidArg)?,
+                "secret" => self.secret = value,
+                "issuer" => *issuer = value,
+                "digits" => self.digits = value.parse().map_err(|_| Error::InvalidArg)?,
+                "period" => self.period = value.parse().map_err(|_| Error::InvalidArg)?,
                 "algorithm" => {
-                    entry.algorithm = match value.to_ascii_uppercase().as_str() {
+                    self.algorithm = match value.to_ascii_uppercase().as_str() {
                         "SHA1" => TotpAlgo::Sha1,
                         "SHA256" => TotpAlgo::Sha256,
                         "SHA512" => TotpAlgo::Sha512,
@@ -404,11 +415,19 @@ impl TotpEntry {
                 _ => {}
             }
         }
-        if entry.secret.is_empty() || entry.name.is_empty() {
+        let control = |t: &str| t.chars().any(char::is_control);
+        if self.secret.is_empty() || self.name.is_empty() || control(&self.name) || control(issuer)
+        {
             return Err(Error::InvalidArg);
         }
-        entry.issuer = issuer;
-        Ok(entry)
+        Ok(())
+    }
+}
+
+/// Overwrites a secret before its memory is freed.
+fn wipe(mut bytes: Vec<u8>) {
+    for b in bytes.iter_mut() {
+        unsafe { core::ptr::write_volatile(b, 0) };
     }
 }
 
@@ -449,7 +468,7 @@ pub struct TotpInfo {
 ///         after the user confirmed and ends the request as [`Outcome::Failed`].
 pub fn totp_add(entry: &TotpEntry, action_id: u32) -> Result<()> {
     let (name, issuer, secret) = totp_strings(entry)?;
-    check(unsafe {
+    let rc = unsafe {
         ffi::host_key_totp_add(
             name.as_ptr(),
             issuer.as_ptr(),
@@ -459,7 +478,9 @@ pub fn totp_add(entry: &TotpEntry, action_id: u32) -> Result<()> {
             entry.algorithm.raw(),
             action_id,
         )
-    })
+    };
+    wipe(secret.into_bytes());
+    check(rc)
 }
 
 /// \brief The TOTP entries this plugin added and still owns.
@@ -489,7 +510,7 @@ pub fn totp_list() -> Result<Vec<TotpInfo>> {
 ///         not own entry `id`.
 pub fn totp_edit(id: u32, entry: &TotpEntry, action_id: u32) -> Result<()> {
     let (name, issuer, secret) = totp_strings(entry)?;
-    check(unsafe {
+    let rc = unsafe {
         ffi::host_key_totp_edit(
             id,
             name.as_ptr(),
@@ -500,7 +521,9 @@ pub fn totp_edit(id: u32, entry: &TotpEntry, action_id: u32) -> Result<()> {
             entry.algorithm.raw(),
             action_id,
         )
-    })
+    };
+    wipe(secret.into_bytes());
+    check(rc)
 }
 
 /// \brief Ask the user to delete entry `id` (Y, then the badge PIN).

@@ -29,6 +29,13 @@ const MONTH_FIT_MUL: i64 = 153;
 const MONTH_FIT_ADD: i64 = 2;
 const MONTH_FIT_DIV: i64 = 5;
 
+/// \brief How a conference counts time: its UTC offset and the local hour at which its days begin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Zone {
+    pub offset_s: i32,
+    pub cutoff_h: u8,
+}
+
 /// \brief Broken-down local time. `weekday` 0 = Sunday.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalDateTime {

@@ -1,0 +1,57 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//pretalx//programme.europython.eu//europython-2026
+BEGIN:VTIMEZONE
+TZID:Poland
+BEGIN:DAYLIGHT
+DTSTART:20250713T000000
+TZNAME:CEST
+TZOFFSETFROM:+0200
+TZOFFSETTO:+0200
+END:DAYLIGHT
+BEGIN:STANDARD
+DTSTART:20251026T030000
+RDATE:20261025T030000
+TZNAME:CET
+TZOFFSETFROM:+0200
+TZOFFSETTO:+0100
+END:STANDARD
+BEGIN:DAYLIGHT
+DTSTART:20260329T030000
+RDATE:20270328T030000
+TZNAME:CEST
+TZOFFSETFROM:+0100
+TZOFFSETTO:+0200
+END:DAYLIGHT
+END:VTIMEZONE
+BEGIN:VEVENT
+SUMMARY:Monday Registration & Welcome @ Entrance 3 - 
+DTSTART;TZID=Poland:20260713T083000
+DTEND;TZID=Poland:20260713T093000
+DTSTAMP:20261229T002306Z
+UID:pretalx-europython-2026-CSDM3D@programme.europython.eu
+DESCRIPTION:Welcome to EuroPython 2026! Please notice the registration wil
+ l happen on the Entrance 3.\nYou can pick up your badges at any time durin
+ g the week as long as we are open!\nIf you want to avoid the morning rush 
+ on Wednesday\, come on Monday and Tuesday!\nEnjoy the conference!
+LOCATION:S3A
+URL:https://programme.europython.eu/europython-2026/talk/CSDM3D/
+END:VEVENT
+BEGIN:VEVENT
+SUMMARY:Rust Summit at EuroPython - Cheuk Ting Ho
+DTSTART;TZID=Poland:20260713T093000
+DTEND;TZID=Poland:20260713T110000
+DTSTAMP:20261229T002306Z
+UID:pretalx-europython-2026-VYUNHG-0@programme.europython.eu
+DESCRIPTION:## Rust in Python: Deep Dive and Experience Sharing\n\nThis fu
+ ll-day summit is dedicated to exploring the intersection of Rust and the P
+ ython ecosystem. Attendees can expect an intensive schedule built around i
+ n-depth discussions\, collaborative problem-solving\, and practical experi
+ ence sharing focused specifically on integrating Rust into Python projects
+  and the development of high-performance Python tools (e.g.\, using techno
+ logies like PyO3\, Maturin\, or writing performant native extensions). The
+  goal is to move beyond introductory concepts to tackle real-world challen
+LOCATION:F2 (Fishbowl Room)
+URL:https://programme.europython.eu/europython-2026/talk/VYUNHG/
+END:VEVENT
+END:VCALENDAR

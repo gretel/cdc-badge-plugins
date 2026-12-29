@@ -16,19 +16,21 @@ pub const FILE_MAX: usize = 128 * 1024;
 pub const FILE_CLUSTER: usize = 4096;
 /// Schedule hash in front of the descriptions of a bucket file.
 pub const BUCKET_TAG_LEN: usize = 8;
-/// Description bytes of one bucket file: the buckets share what the quota leaves after the largest index, UID
-/// and info files, so a full cache always fits.
+/// Description bytes of one bucket file: the buckets share what the quota leaves after the largest index, UID,
+/// info and conference list files, so a full cache always fits.
 pub const BUCKET_MAX: usize = (FILES_QUOTA
     - quota_bytes(INDEX_MAX_BYTES)
     - quota_bytes(UIDS_MAX_BYTES)
-    - quota_bytes(INFO_MAX_BYTES))
+    - quota_bytes(INFO_MAX_BYTES)
+    - quota_bytes(CONFERENCES_FILE_MAX))
     / BUCKETS_MAX
     / FILE_CLUSTER
     * FILE_CLUSTER
     - BUCKET_TAG_LEN;
 pub const BUCKETS_MAX: usize = 3;
 pub const STAGE_MIN_EVENTS: usize = 10;
-pub const DAY_CUTOFF_H: u32 = 6;
+/// Hour at which a conference day begins unless its list entry says otherwise.
+pub const DAY_CUTOFF_H: u8 = 6;
 pub const FAV_MAX: usize = 512;
 pub const FRIENDS_MAX: usize = 8;
 pub const NICK_MAX: usize = 16;
@@ -45,19 +47,35 @@ pub const TRAVEL_MAX_MIN: u32 = 120;
 pub const POSTS_MAX: usize = 5;
 pub const POST_TEXT_MAX: usize = 600;
 
-/// Requested once per entry of `EVENT_KINDS`: the feed of all kinds exceeds the 1 MiB the host accepts per response.
-pub const DEFAULT_SRC_PUB: &str =
-    "https://api.events.ccc.de/congress/{year}/ical/events/?kind={kind}";
-/// Public values of `EventKind` in the hub API.
-pub const EVENT_KINDS: [&str; 4] = ["official", "assembly", "sos", "lightning"];
+/// List of known conferences on the page that also serves the web installer.
+pub const CONFERENCES_URL: &str = "https://krim404.github.io/cdc-badge-plugins/conferences.json";
+/// Largest list file that is read.
+pub const CONFERENCES_FILE_MAX: usize = 16 * 1024;
+/// The list is requested at most once in this time.
+pub const CONFERENCES_MAX_AGE_S: i64 = 24 * 3600;
+pub const CONFERENCES_MAX: usize = 64;
+pub const CONF_ID_MAX: usize = 32;
+pub const CONF_NAME_MAX: usize = 24;
+pub const CONF_CREDIT_MAX: usize = 80;
+pub const CONF_FEEDS_MAX: usize = 8;
+/// Bytes of the stored selected conference.
+pub const CONF_BLOB_MAX: usize = 4 * 1024;
+pub const URL_MAX: usize = 255;
+/// Body bytes one request of a feed asks for, the most the host accepts per response.
+pub const FEED_PART: usize = 1024 * 1024;
+/// Bytes at the start of a part that repeat the end of the part before; a difference shows that the feed changed.
+pub const FEED_OVERLAP: usize = 256;
 pub const DEFAULT_LAT: &str = "53.5634";
 pub const DEFAULT_LON: &str = "9.9846";
 pub const DEFAULT_MASTO: &str = "c3infodesk@chaos.social";
 pub const DEFAULT_TRAVEL_MIN: u32 = 10;
 
 pub const ICAL_LINE_MAX: usize = 8192;
+/// Bytes read of a DESCRIPTION line: link lines, `DESC_MAX` bytes of text and their escapes.
+pub const ICAL_DESC_LINE_MAX: usize = 600;
 pub const ICAL_DEFAULT_DURATION_S: i64 = 30 * 60;
-pub const ICAL_HEADING_MAX_CHARS: usize = 20;
+/// Bytes in which the heading after the links of a description ends.
+pub const ICAL_HEADING_MAX: usize = 22;
 /// Category markers that are never dropped by the category cap (case-insensitive).
 pub const CAT_OFFICIAL: &str = "official";
 pub const CAT_NOT_RECORDED: &str = "not recorded";
@@ -73,9 +91,17 @@ pub const MASTO_ACCOUNT_MAX: usize = 64;
 pub const FORECAST_HOURS: usize = 12;
 
 pub const NVS_SCHED_AT: &str = "sched_at";
-pub const NVS_YEAR: &str = "year";
+/// Selected conference as JSON.
+pub const NVS_CONF: &str = "conf";
+/// Time of the last answered request for the conference list.
+pub const NVS_CONF_AT: &str = "conf_at";
+/// Set while the volume has no room for the schedule.
+pub const NVS_NO_ROOM: &str = "no_room";
+/// Set when only the main programme is loaded.
+pub const NVS_MAIN_ONLY: &str = "main_only";
 pub const NVS_ALARMS: &str = "alarms";
 pub const NVS_FAVS: &str = "favs";
+/// Address of the user's own calendar.
 pub const NVS_SRC_PUB: &str = "src_pub";
 pub const NVS_LAT: &str = "lat";
 pub const NVS_LON: &str = "lon";
@@ -90,6 +116,7 @@ pub const RMEM_EXTRA: &str = "cg_extra";
 
 pub const FILE_INDEX: &str = "s.bin";
 pub const FILE_UIDS: &str = "u.bin";
+pub const FILE_CONFERENCES: &str = "conf.json";
 pub const UIDS_MAX_BYTES: usize = EVENTS_MAX * (UID_MAX + 2) + 8;
 pub const INFO_MAX_BYTES: usize = 8 * 1024;
 pub const SETTING_MAX_BYTES: usize = 256;
@@ -104,9 +131,9 @@ pub const TRAVEL_INPUT_DIGITS: u16 = 3;
 pub const TOAST_MS: u16 = 2000;
 pub const JSON_BODY_MAX: usize = 64 * 1024;
 pub const FORECAST_SPAN_S: i64 = FORECAST_HOURS as i64 * 3600;
-pub const STREAM_CHUNK: usize = 1024;
-/// Time after which a sync step ends; the rest of the 50 ms plugin tick is left to the other tasks.
-pub const STEP_MS: u64 = 40;
+pub const STREAM_CHUNK: usize = 4096;
+/// Time after which a sync step ends. The pause of the tick task after it is short compared to this.
+pub const STEP_MS: u64 = 150;
 /// Received kilobytes between two redraws of the sync progress.
 pub const PROGRESS_REDRAW_KB: usize = 64;
 pub const AUTO_WIFI_TIMEOUT_MS: u32 = 5_000;

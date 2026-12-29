@@ -187,7 +187,13 @@ pub fn ftm_start(bssid: &[u8; 6], channel: u8, frames: u8) -> Result<()> {
 
 /// \brief Read the outcome of the last FTM session.
 pub fn ftm_result() -> Result<FtmResult> {
-    let mut raw = ffi::FtmResultRaw { status: 0, rssi: 0, frames: 0, reserved: 0, dist_cm: 0 };
+    let mut raw = ffi::FtmResultRaw {
+        status: 0,
+        rssi: 0,
+        frames: 0,
+        reserved: 0,
+        dist_cm: 0,
+    };
     check(unsafe { ffi::host_wifi_ftm_result(&mut raw) })?;
     let status = match core::ffi::c_int::from(raw.status) {
         ffi::HOST_FTM_IDLE => FtmStatus::Idle,
@@ -195,7 +201,12 @@ pub fn ftm_result() -> Result<FtmResult> {
         ffi::HOST_FTM_OK => FtmStatus::Ok,
         _ => FtmStatus::Failed,
     };
-    Ok(FtmResult { status, rssi: raw.rssi, frames: raw.frames, dist_cm: raw.dist_cm })
+    Ok(FtmResult {
+        status,
+        rssi: raw.rssi,
+        frames: raw.frames,
+        dist_cm: raw.dist_cm,
+    })
 }
 
 /// \brief The FTM responder soft-AP of this plugin; stopped when dropped.
@@ -224,6 +235,9 @@ impl FtmResponder {
 
 impl Drop for FtmResponder {
     fn drop(&mut self) {
-        crate::log::if_err("wifi", check(unsafe { ffi::host_wifi_ftm_responder_stop() }));
+        crate::log::if_err(
+            "wifi",
+            check(unsafe { ffi::host_wifi_ftm_responder_stop() }),
+        );
     }
 }

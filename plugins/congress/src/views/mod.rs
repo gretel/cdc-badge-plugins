@@ -18,7 +18,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::consts::SEARCH_STEP_EVENTS;
-use crate::core::civil::{local_to_utc, to_local};
+use crate::core::civil::{local_to_utc, to_local, Zone};
 use crate::gfx::paint::Painter;
 use crate::gfx::text::{truncate, width, wrap, Font};
 use crate::gfx::widgets::{self, HeaderData, TimelineData, CLOCK_UNSET};
@@ -27,6 +27,7 @@ use crate::model::Model;
 use crate::schedule::model::{Event, Schedule};
 use crate::schedule::query::{self, Day};
 use crate::schedule::search::Search;
+use crate::sync::SyncError;
 use cdc_badge_plugin::describe;
 use layout::*;
 
@@ -87,6 +88,8 @@ pub enum Action {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmptyKind {
     NoData,
+    /// The badge has no room to keep the schedule.
+    NoRoom,
     Syncing,
     NothingMine,
     NothingDay,
@@ -189,9 +192,22 @@ pub enum Screen {
 pub struct Cx<'a> {
     pub data: &'a Model,
     pub now: Option<i64>,
+    /// UTC offset of the shown times and the hour at which a day of the conference begins.
     pub offset_s: i32,
+    pub cutoff_h: u8,
+    /// UTC offset of the clock in the title row, the one of the badge.
+    pub clock_offset_s: i32,
     pub battery: Option<u8>,
     pub tr: &'a dyn Tr,
+}
+
+impl Cx<'_> {
+    pub fn zone(&self) -> Zone {
+        Zone {
+            offset_s: self.offset_s,
+            cutoff_h: self.cutoff_h,
+        }
+    }
 }
 
 /// \brief Position in `list`, which is in start order, of the first event with the latest start up to `now`. Events
@@ -210,14 +226,14 @@ pub fn day_state(cx: &Cx, day: usize) -> DayState {
     let Some(s) = cx.data.schedule() else {
         return DayState::default();
     };
-    let days = query::days(s, cx.offset_s);
+    let days = query::days(s, cx.zone());
     let Some(d) = days.get(day) else {
         return DayState::default();
     };
-    let list = query::day_events(s, d, cx.data.official_only, cx.offset_s);
+    let list = query::day_events(s, d, cx.data.official_only, cx.zone());
     let sel = cx
         .now
-        .filter(|&now| query::day_of(now, cx.offset_s) == *d)
+        .filter(|&now| query::day_of(now, cx.zone()) == *d)
         .map_or(0, |now| now_position(s, &list, now));
     DayState {
         day,
@@ -230,8 +246,8 @@ pub fn day_state(cx: &Cx, day: usize) -> DayState {
 /// \brief Index of today's congress day; `None` without clock or when today is no congress day.
 fn today_day(cx: &Cx) -> Option<usize> {
     let now = cx.now?;
-    let today = query::day_of(now, cx.offset_s);
-    query::days(cx.data.schedule()?, cx.offset_s)
+    let today = query::day_of(now, cx.zone());
+    query::days(cx.data.schedule()?, cx.zone())
         .iter()
         .position(|d| *d == today)
 }
@@ -380,7 +396,7 @@ fn topic(s: &Screen) -> HelpTopic {
 fn day_count(cx: &Cx) -> usize {
     cx.data
         .schedule()
-        .map_or(0, |s| query::days(s, cx.offset_s).len())
+        .map_or(0, |s| query::days(s, cx.zone()).len())
 }
 
 fn changed(c: bool) -> Action {
@@ -411,7 +427,7 @@ fn jump_to_hour(st: &mut DayState, cx: &Cx, hour: u8) {
     let (Some(s), Some(day)) = (cx.data.schedule(), day_at(cx, st.day)) else {
         return;
     };
-    let t = query::hour_of_day(&day, hour, cx.offset_s);
+    let t = query::hour_of_day(&day, hour, cx.zone());
     st.sel = st
         .list
         .partition_point(|&i| s.events[i].start < t)
@@ -482,9 +498,9 @@ fn my_day_list(cx: &Cx, day: usize) -> Vec<usize> {
     let Some(s) = cx.data.schedule() else {
         return Vec::new();
     };
-    let days = query::days(s, cx.offset_s);
+    let days = query::days(s, cx.zone());
     days.get(day).map_or_else(Vec::new, |d| {
-        query::my_day(s, (&cx.data.favs, &cx.data.alarms), d, cx.offset_s)
+        query::my_day(s, (&cx.data.favs, &cx.data.alarms), d, cx.zone())
     })
 }
 
@@ -591,7 +607,9 @@ pub fn key(s: &mut Screen, cx: &Cx, k: Key) -> Action {
             Key::Digit(d @ (KEY_UP | KEY_DOWN)) => {
                 step(&mut st.sel, d == KEY_UP, StartEntry::ALL.len() - 1)
             }
+            // Only a congress has an info screen; elsewhere the entry starts the sync itself.
             Key::Yes => match StartEntry::ALL.get(st.sel) {
+                Some(StartEntry::Info) if !cx.data.conference.is_congress() => Action::Sync,
                 Some(e) => {
                     *s = e.open(cx);
                     Action::Redraw
@@ -611,7 +629,7 @@ pub fn key(s: &mut Screen, cx: &Cx, k: Key) -> Action {
 
 fn day_at(cx: &Cx, idx: usize) -> Option<Day> {
     let s = cx.data.schedule()?;
-    query::days(s, cx.offset_s).get(idx).copied()
+    query::days(s, cx.zone()).get(idx).copied()
 }
 
 fn day_label(cx: &Cx, d: &Day) -> String {
@@ -743,7 +761,7 @@ fn alt(s: &Screen, cx: &Cx, g: &Graphics) -> Option<String> {
 /// \brief Timeline bar of a congress day with its "My day" events.
 /// \return The number of "My day" blocks and of conflicts drawn; `None` without a timeline.
 fn timeline_of(p: &mut dyn Painter, cx: &Cx, day: Option<Day>) -> Option<(usize, usize)> {
-    let (w0, w1, mine) = day.and_then(|d| cx.data.timeline(&d, cx.offset_s))?;
+    let (w0, w1, mine) = day.and_then(|d| cx.data.timeline(&d, cx.zone()))?;
     Some(widgets::timeline(
         p,
         &TimelineData {
@@ -764,6 +782,9 @@ fn empty_kind(s: &Screen, cx: &Cx) -> Option<EmptyKind> {
         Screen::Start(_) => None,
         Screen::Info(_) if cx.data.info.is_none() => Some(EmptyKind::NoInfo),
         Screen::Info(_) => None,
+        _ if no_schedule && cx.data.status.last_error == Some(SyncError::NoRoom) => {
+            Some(EmptyKind::NoRoom)
+        }
         _ if no_schedule => Some(EmptyKind::NoData),
         Screen::MyDay(st) if myday::items(cx, st.day).is_empty() => Some(EmptyKind::NothingMine),
         Screen::Day(st) if st.list.is_empty() => Some(EmptyKind::NothingDay),
@@ -791,7 +812,7 @@ pub fn render(s: &Screen, cx: &Cx, p: &mut dyn Painter) -> Option<String> {
         &HeaderData {
             left: &left,
             right: syncing.as_deref(),
-            clock: cx.now.map(|t| to_local(t, cx.offset_s)),
+            clock: cx.now.map(|t| to_local(t, cx.clock_offset_s)),
             battery_pct: cx.battery,
         },
     );
@@ -842,7 +863,6 @@ mod tests {
         };
         let mut m = Model::default();
         m.set_schedule(Schedule {
-            year: 2026,
             rooms: vec!["a".into()],
             events: (0..12)
                 .map(|n| match n {
@@ -862,6 +882,8 @@ mod tests {
             data: m,
             now: None,
             offset_s: OFF,
+            cutoff_h: 6,
+            clock_offset_s: OFF,
             battery: Some(50),
             tr: &TR,
         }

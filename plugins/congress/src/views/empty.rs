@@ -14,6 +14,7 @@ use alloc::string::ToString;
 fn keys(k: EmptyKind) -> (&'static str, &'static str) {
     match k {
         EmptyKind::NoData => ("empty_no_data", "hint_sync"),
+        EmptyKind::NoRoom => ("empty_no_room", "hint_no_room"),
         EmptyKind::Syncing => ("empty_syncing", "hint_syncing"),
         EmptyKind::NothingMine => ("empty_nothing_mine", "hint_nothing_mine"),
         EmptyKind::NothingDay => ("empty_nothing_day", "hint_nothing_day"),

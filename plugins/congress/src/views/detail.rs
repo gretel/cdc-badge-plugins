@@ -102,7 +102,7 @@ pub(super) fn render(st: &DetailState, cx: &Cx, p: &mut dyn Painter) -> Graphics
         return Graphics::default();
     };
     let i = st.event;
-    let timeline = timeline_of(p, cx, Some(query::day_of(s.events[i].start, cx.offset_s)));
+    let timeline = timeline_of(p, cx, Some(query::day_of(s.events[i].start, cx.zone())));
     let b = blocks(cx, s, i);
     for (n, line) in b.title.iter().enumerate() {
         p.text(
