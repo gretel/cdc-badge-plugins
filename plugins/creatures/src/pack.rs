@@ -18,9 +18,11 @@ use alloc::vec::Vec;
 
 /// Two clusters. A change rewrites one pack.
 const PACK_LEN: usize = 2 * 4096;
-/// Two packs less than the 512 KiB of a plugin take: one for the second version
-/// during a write, one for other files in the folder.
-pub const PACKS: usize = 512 * 1024 / PACK_LEN - 2;
+/// Packs that get new creatures. Of the 512 KiB of a plugin they leave one pack for
+/// the second version during a write, the files of [`crate::stock`] and 4 KiB.
+pub const PACKS: usize = 59;
+/// Packs that are read. Version 0.1.0 filled this many.
+const PACKS_READ: usize = 62;
 pub const SLOTS: usize = 7;
 const HEADER_LEN: usize = 12;
 const SLOT_LEN: usize = (PACK_LEN - HEADER_LEN) / SLOTS;
@@ -47,7 +49,7 @@ pub struct Failed;
 pub const FILE_MAX: usize = PACK_LEN;
 
 /// FNV-1a.
-fn checksum(bytes: &[u8]) -> [u8; 4] {
+pub fn checksum(bytes: &[u8]) -> [u8; 4] {
     let sum = bytes.iter().fold(0x811C_9DC5u32, |sum, byte| {
         (sum ^ u32::from(*byte)).wrapping_mul(0x0100_0193)
     });
@@ -119,7 +121,7 @@ struct Current {
 }
 
 #[derive(Debug)]
-pub struct Packs([Current; PACKS]);
+pub struct Packs([Current; PACKS_READ]);
 
 impl Default for Packs {
     fn default() -> Self {
@@ -133,7 +135,7 @@ impl Packs {
             [Current {
                 side: 0,
                 generation: 0,
-            }; PACKS],
+            }; PACKS_READ],
         )
     }
 
@@ -141,7 +143,7 @@ impl Packs {
     pub fn stored(files: &impl Files) -> Vec<usize> {
         let names = files.list();
         let exists = |pack: &usize| (0..2).any(|side| names.contains(&file_name(*pack, side)));
-        (0..PACKS).filter(exists).collect()
+        (0..PACKS_READ).filter(exists).collect()
     }
 
     /// Records of a pack and the number of damaged ones. Settles which version
@@ -288,7 +290,8 @@ mod tests {
 
     #[test]
     fn sizes() {
-        assert_eq!((PACKS, PACKS * SLOTS, RECORD_MAX), (62, 434, 1162));
+        assert_eq!((PACKS, PACKS * SLOTS, RECORD_MAX), (59, 413, 1162));
+        const { assert!((PACKS + 1) * PACK_LEN + crate::stock::FILES * 4096 < 512 * 1024) };
         assert!(encode(1, &records(7)).len() <= PACK_LEN);
     }
 

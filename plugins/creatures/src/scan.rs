@@ -1,12 +1,15 @@
 //! \file
 //! \brief Reads creature cards and writes copies of them in short steps.
 
-use crate::app::{redraw, save_failed, show, toast, unix_time, Flash, Screen, STATE, TAG};
+use crate::app::{
+    random_u64, redraw, save_failed, show, toast, unix_time, Flash, Screen, STATE, TAG,
+};
 use crate::card::{Card, Error, Id};
 use crate::image::{self, user_writes, PageWrite};
 use crate::ndef::Capability;
 use crate::original::{Original, PAGES_MAX, USER_END};
 use crate::rc522::{self, Reader, PAGE_LEN};
+use crate::store::Found;
 use crate::tag::Kind;
 use crate::tagio;
 use alloc::format;
@@ -200,16 +203,18 @@ fn no_creature() {
 fn collect(card: Card, original: Original) {
     let scanned = {
         let mut st = STATE.borrow_mut();
-        st.journal.scan(&Flash, card, original, unix_time())
+        st.journal
+            .scan(&Flash, card, original, unix_time(), random_u64())
     };
-    let entry = match scanned {
-        Ok(entry) => entry,
+    let (entry, found) = match scanned {
+        Ok(scanned) => scanned,
         Err(e) => return save_failed(e),
     };
     let id = entry.id();
     {
         let mut st = STATE.borrow_mut();
-        let is_new = entry.scans == 1;
+        (st.found, st.found_ms) = (found, uptime_ms());
+        let is_new = found == Found::New;
         st.reveal_ms = if is_new { uptime_ms() + SHAPE_MS } else { 0 };
         if is_new {
             st.search.clear();
@@ -230,9 +235,12 @@ fn ask(reader: &Reader, tag: rc522::Card, kind: Kind, id: Id) -> Job {
         let Some(entry) = st.current.as_ref().filter(|e| e.id() == id) else {
             return Job::Poll;
         };
-        let original = entry.original.as_ref();
+        let original = entry.original();
         let is_original = original.is_some_and(|o| o.uid == tag.uid);
-        (entry.user_memory(), is_original)
+        let Some(memory) = original.and_then(Original::area) else {
+            return Job::Poll;
+        };
+        (memory, is_original)
     };
     let writes = match plan(reader, kind, &memory) {
         Ok(writes) => writes,

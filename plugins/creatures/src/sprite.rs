@@ -108,7 +108,7 @@ fn sprite_inks(card: &Card) -> [u8; WHITE + 1] {
 
 /// The shape of the creature in solid black: all but the colour that covers most
 /// of the border. A bitmap like that of [`render`].
-pub fn silhouette(card: &Card, scale: usize) -> Vec<u8> {
+pub fn silhouette(card: &Card, scale: usize, mirrored: bool) -> Vec<u8> {
     let last = SPRITE_SIDE - 1;
     let mut counts = [0; WHITE + 1];
     for i in 0..last {
@@ -119,7 +119,7 @@ pub fn silhouette(card: &Card, scale: usize) -> Vec<u8> {
     let ground = (0..=WHITE).max_by_key(|c| counts[*c]).unwrap_or(WHITE);
     let mut inks = [INK_MAX as u8; WHITE + 1];
     inks[ground] = 0;
-    draw(card, scale, false, &inks)
+    draw(card, scale, mirrored, &inks)
 }
 
 /// Bitmap for `canvas::draw_bitmap` with sides of `SPRITE_SIDE * scale`
@@ -222,9 +222,9 @@ mod tests {
         let mut p = *plain(7, 6).payload();
         // Three pixels in the middle.
         p[9 + 19 * 19..][..2].copy_from_slice(&[0x12, 0x37]);
-        let shape = silhouette(&Card::from_payload(&p).unwrap(), 1);
+        let shape = silhouette(&Card::from_payload(&p).unwrap(), 1, false);
         assert_eq!(black(&shape), 3);
-        assert_eq!(black(&silhouette(&plain(3, 1), 2)), 0);
+        assert_eq!(black(&silhouette(&plain(3, 1), 2, false)), 0);
     }
 
     #[test]

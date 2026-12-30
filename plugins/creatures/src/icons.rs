@@ -190,6 +190,23 @@ pub const HEART: Icon<SIDE> = [
     0b000000000000,
 ];
 
+/// Pictogram: mark of a traded creature, two cards.
+#[rustfmt::skip]
+pub const TRADED: Icon<SIDE> = [
+    0b111111100000,
+    0b100000100000,
+    0b100000100000,
+    0b100011111110,
+    0b100010000010,
+    0b100010000010,
+    0b100010000010,
+    0b100010000010,
+    0b111110000010,
+    0b000010000010,
+    0b000010000010,
+    0b000011111110,
+];
+
 /// Pictogram: reader that waits for a card.
 #[rustfmt::skip]
 pub const READER_ON: Icon<SIDE> = [

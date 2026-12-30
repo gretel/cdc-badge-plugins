@@ -37,10 +37,14 @@ PACK_HEADER = 12
 SLOTS = 7
 SLOT_LEN = (PACK_LEN - PACK_HEADER) // SLOTS
 SLOT_HEAD = 6
-RECORD_FORMAT = 2
 RECORD_HEAD = struct.Struct("<BHHBBBBHqHHH")
-PROGRESS_LEN = 6
+# Bytes between the head and the source for each format: progress, or day of the last
+# daily battle, progress, genes and fingerprint. Version 0.1.0 wrote format 2.
+RECORD_FORMATS = {2: 6, 3: 2 + 6 + 4 + 8}
 FROM_PAYLOAD, FROM_TAG = 0, 1
+# The badge that gave a copy, in front of the payload from format 3 on.
+GIVER_LEN = 3
+UNKNOWN_BADGE = "unknown badge"
 PACK_NAME = re.compile(r"p(\d\d)[ab]\.bin")
 SIGNATURE = {0: "not checked", 1: "signed", 2: "not signed"}
 
@@ -102,14 +106,21 @@ def unpack_text(field):
 
 def read_record(record):
     """Creature of a record, None for one in another format."""
-    if len(record) < RECORD_HEAD.size + PROGRESS_LEN + 1 or record[0] != RECORD_FORMAT:
+    source_at = RECORD_HEAD.size + RECORD_FORMATS.get(record[0] if record else 0, len(record))
+    if source_at >= len(record):
         return None
-    (_, event, card, kind, _team, favourite, signature, number, first_scan, scans, _won,
+    (form, event, card, kind, _team, favourite, signature, number, first_scan, scans, _won,
      _lost) = RECORD_HEAD.unpack_from(record)
-    source, body = record[RECORD_HEAD.size + PROGRESS_LEN], record[RECORD_HEAD.size + PROGRESS_LEN + 1:]
+    source, body = record[source_at], record[source_at + 1:]
+    traded = ""
     if source == FROM_TAG:
         at = body.find(CARD_TYPE)
         body = body[at + len(CARD_TYPE):] if at >= 0 else b""
+    else:
+        giver = 0
+        if form > 2:
+            giver, body = int.from_bytes(body[:GIVER_LEN], "little"), body[GIVER_LEN:]
+        traded = f"{giver:06X}" if giver else UNKNOWN_BADGE
     payload = body[:PAYLOAD_LEN]
     if len(payload) < PAYLOAD_LEN or not 1 <= kind <= len(TYPES):
         return None
@@ -122,7 +133,8 @@ def read_record(record):
         "traits": [t for t in (unpack_text(payload[field]) for field in TRAITS) if t],
         "found": datetime.datetime.fromtimestamp(first_scan) if first_scan > 0 else None,
         "scans": scans,
-        "signature": SIGNATURE.get(signature, SIGNATURE[0]),
+        "signature": "" if traded else SIGNATURE.get(signature, SIGNATURE[0]),
+        "traded": traded,
         "favourite": favourite == 1,
         "secret": payload[SECRET].rstrip(b"\0").decode("utf-8", "replace").strip(),
         "sprite": payload[SPRITE_AT:SPRITE_AT + SPRITE_SIDE ** 2 // 2],
@@ -265,9 +277,17 @@ def found_text(creature):
 def card_html(creature):
     kind, colour, ink, _ = TYPES[creature["kind"]]
     name = html.escape(creature["name"])
-    search = " ".join([creature["name"], kind, creature["event"], creature["card"], *creature["traits"]])
+    search = " ".join([creature["name"], kind, creature["event"], creature["card"], *creature["traits"],
+                       "traded " + creature["traded"] if creature["traded"] else ""])
     traits = "".join(f"<li>{html.escape(t)}</li>" for t in creature["traits"])
-    note = "" if creature["signature"] == SIGNATURE[1] else f", {creature['signature']}"
+    note, found, scans = "", "Found", f"<dt>Scans</dt><dd>{creature['scans']}</dd>"
+    if creature["traded"]:
+        note = f'<span class="m">&#8644; Traded, {creature["traded"]}</span>'
+        found, scans = "Traded", ""
+    elif creature["signature"] == SIGNATURE[1]:
+        note = '<span class="m">&#10003; Signed</span>'
+    else:
+        note = f", {creature['signature']}"
     heart = ' <span title="favourite">&#9829;</span>' if creature["favourite"] else ""
     secret = ""
     if creature["secret"]:
@@ -278,8 +298,8 @@ data-k="{kind}" data-e="{creature['event']}" data-f="{html.escape(search.lower()
 <img alt="Picture of {name}" width="38" height="38" src="data:image/png;base64,{base64.b64encode(png(creature)).decode()}">
 <p class="k">{kind}{note}</p>
 <ul>{traits}</ul>
-<dl><dt>Found</dt><dd>{found_text(creature)}</dd><dt>Event</dt><dd>{creature['event']}</dd>\
-<dt>Card</dt><dd>{creature['card']}</dd><dt>Scans</dt><dd>{creature['scans']}</dd></dl>{secret}
+<dl><dt>{found}</dt><dd>{found_text(creature)}</dd><dt>Event</dt><dd>{creature['event']}</dd>\
+<dt>Card</dt><dd>{creature['card']}</dd>{scans}</dl>{secret}
 </article>
 """
 
@@ -290,9 +310,11 @@ def options(values):
 
 def page(creatures, title):
     events = [c["event"] for c in creatures]
+    traded = sum(1 for c in creatures if c["traded"])
+    copies = f", {traded} of them traded copies" if traded else ""
     fields = {
         "@TITLE@": html.escape(title),
-        "@COUNT@": f"{len(creatures)} cards from {len(set(events))} events, collected with the CDC Badge",
+        "@COUNT@": f"{len(creatures)} cards from {len(set(events))} events, collected with the CDC Badge{copies}",
         "@KINDS@": options(TYPES[c["kind"]][0] for c in creatures),
         "@EVENTS@": options(events),
         "@CARDS@": "".join(card_html(c) for c in creatures),
@@ -305,11 +327,12 @@ def write_csv(path, creatures):
     with open(path, "w", newline="", encoding="utf-8-sig") as file:
         out = csv.writer(file)
         out.writerow(["number", "name", "type", "event", "card", "trait 1", "trait 2", "trait 3",
-                      "found", "scans", "signature", "favourite", "secret text"])
+                      "found", "scans", "signature", "favourite", "secret text", "traded by badge"])
         for c in creatures:
             traits = (c["traits"] + [""] * 3)[:3]
             out.writerow([c["number"], c["name"], TYPES[c["kind"]][0], c["event"], c["card"], *traits,
-                          found_text(c), c["scans"], c["signature"], "yes" if c["favourite"] else "", c["secret"]])
+                          found_text(c), c["scans"], c["signature"], "yes" if c["favourite"] else "", c["secret"],
+                          c["traded"]])
 
 
 PAGE = """<!DOCTYPE html>
@@ -340,6 +363,7 @@ align-items:baseline;gap:8px;padding:6px 12px 8px}
 h2{margin:0;font-size:1.05rem;line-height:1.25;overflow-wrap:anywhere}
 img{width:100%;height:auto;aspect-ratio:1;image-rendering:pixelated;display:block;background:#fff}
 .k{margin:10px 12px 0;font-weight:600}
+.m{float:right;font-weight:400;font-size:.88rem;border:1px solid var(--line);border-radius:99px;padding:1px 10px}
 ul{list-style:none;margin:6px 12px 10px;padding:0;display:flex;flex-wrap:wrap;gap:6px}
 li{border:1px solid var(--line);border-radius:99px;padding:1px 10px;font-size:.88rem}
 dl{display:grid;grid-template-columns:auto 1fr;gap:1px 12px;margin:auto 12px 12px;padding-top:8px;\
@@ -354,7 +378,7 @@ footer{padding:0 clamp(16px,4vw,48px) 40px;color:var(--soft);font-size:.9rem}
 </style></head><body>
 <div class="top"><h1>@TITLE@</h1><p>@COUNT@</p></div>
 <form onsubmit="return false">
-<input id="q" type="search" placeholder="Name, trait or card number" aria-label="Search">
+<input id="q" type="search" placeholder="Name, trait, card or badge" aria-label="Search">
 <select id="k" aria-label="Type"><option value="">All types</option>@KINDS@</select>
 <select id="e" aria-label="Event"><option value="">All events</option>@EVENTS@</select>
 <select id="s" aria-label="Sort"><option value="n">Oldest find first</option><option value="r">Newest first</option>\

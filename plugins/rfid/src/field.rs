@@ -2,15 +2,14 @@
 //! \brief The field of the reader: finds the reader and tells when a new tag
 //!        comes into its field. Built for the badge only.
 
+use crate::presence::Presence;
 use crate::rc522::{Card, Error, Reader, Result};
 use cdc_badge_plugin::i2c;
 
 /// Buses that may carry the reader: Grove port and expansion bus.
 const BUSES: [u8; 2] = [i2c::GROVE, i2c::EXPANSION];
 const FIND_MS: u64 = 2000;
-const POLL_MS: u64 = 400;
-/// Polls without an answer until a tag counts as taken away.
-const GONE_POLLS: u8 = 2;
+const POLL_MS: u64 = 250;
 
 pub struct Field {
     pub reader: Option<Reader>,
@@ -18,9 +17,7 @@ pub struct Field {
     pub held: bool,
     /// More than one tag in the field.
     pub several: bool,
-    /// The tag in the field was handled, and the polls it missed since.
-    present: bool,
-    missed: u8,
+    presence: Presence,
     next_ms: u64,
 }
 
@@ -30,8 +27,7 @@ impl Field {
             reader: None,
             held: false,
             several: false,
-            present: false,
-            missed: 0,
+            presence: Presence::new(),
             next_ms: 0,
         }
     }
@@ -59,21 +55,19 @@ impl Field {
         match found {
             Err(e @ (Error::Bus | Error::Held)) => Err(e),
             Err(Error::Silent) => {
-                self.missed = self.missed.saturating_add(1);
-                self.present &= self.missed < GONE_POLLS;
+                self.presence.miss();
                 Ok(None)
             }
-            // A tag at the edge of the field; the next poll tries again.
+            // A tag at the edge of the field, or two of them during a swap; the next
+            // poll tries again.
             Err(_) => Ok(None),
-            Ok(card) => {
-                self.missed = 0;
-                Ok((!self.present).then_some(card))
-            }
+            Ok(card) => Ok(self.presence.is_new(&card.uid).then_some(card)),
         }
     }
 
-    /// The tag in the field counts as handled until it is taken away.
+    /// The tag that [`Self::poll`] gave last counts as handled until it is taken
+    /// away; `false` forgets that.
     pub fn set_handled(&mut self, handled: bool) {
-        self.present = handled;
+        self.presence.set_handled(handled);
     }
 }

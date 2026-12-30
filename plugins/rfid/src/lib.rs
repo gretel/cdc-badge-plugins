@@ -16,6 +16,7 @@ mod field;
 pub mod history;
 pub mod image;
 pub mod ndef;
+pub mod presence;
 #[cfg(target_arch = "wasm32")]
 mod rc522;
 pub mod tag;

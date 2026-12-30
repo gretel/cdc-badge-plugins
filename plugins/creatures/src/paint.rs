@@ -67,7 +67,7 @@ pub fn bold(x: i16, y: i16, line: &str) -> Result<()> {
 
 /// The first lines of `text` with at most `columns` characters, broken at spaces
 /// where possible.
-fn wrap(text: &str, columns: usize) -> Vec<String> {
+pub fn wrap(text: &str, columns: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for word in text.split(' ') {
         let mut word: Vec<char> = word.chars().collect();
@@ -205,7 +205,7 @@ pub fn stage(card: &Card, pose: Pose) -> Result<()> {
     }
     frame(x, y, STAGE_W, STAGE_W)?;
     if pose == Pose::Hidden {
-        let shape = sprite::silhouette(card, SCALE_LARGE);
+        let shape = sprite::silhouette(card, SCALE_LARGE, false);
         return canvas::draw_bitmap(x + 4, y + 4, LARGE, LARGE, &shape);
     }
     picture(card, x + 4, y + 4, SCALE_LARGE, false)
@@ -222,6 +222,25 @@ fn rays() -> Result<()> {
         for (near_x, far_x) in [(left, 0), (right, RAYS_W - 1)] {
             canvas::draw_triangle(near_x, y, far_x, far - 3, far_x, far + 3, true)?;
         }
+    }
+    Ok(())
+}
+
+/// Two cards, one on the other, for a traded creature. `x`, `y` is the middle.
+pub fn traded(x: i16, y: i16) -> Result<()> {
+    const CARD_W: i16 = 17;
+    const CARD_H: i16 = 22;
+    for (left, top, is_front) in [(x - 14, y - 12, false), (x - 3, y - 4, true)] {
+        canvas::set_ink_white(true)?;
+        canvas::draw_rect(left - 2, top - 2, CARD_W + 4, CARD_H + 4, true)?;
+        canvas::set_ink_white(false)?;
+        canvas::draw_round_rect(left, top, CARD_W, CARD_H, 3, is_front)?;
+        canvas::set_ink_white(is_front)?;
+        // A picture and a line of text.
+        canvas::draw_rect(left + 3, top + 3, CARD_W - 6, 9, is_front)?;
+        canvas::hline(left + 3, top + 15, CARD_W - 6)?;
+        canvas::hline(left + 3, top + 18, CARD_W - 9)?;
+        canvas::set_ink_white(false)?;
     }
     Ok(())
 }

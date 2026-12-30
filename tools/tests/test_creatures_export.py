@@ -18,13 +18,16 @@ def pack_text(text, size):
     return value.to_bytes(size, "little")
 
 
-def record(number, name="Null-Pointer 7", kind=3, source=ce.FROM_TAG, secret=b"<b>hi</b>", at=1798500000):
+def record(number, name="Null-Pointer 7", kind=3, source=ce.FROM_TAG, secret=b"<b>hi</b>", at=1798500000, form=3,
+           giver=0xA1B2C3):
     payload = struct.pack(">HBHI", 0x40C3, kind, number, 0) + bytes([0x1F]) * 722 + pack_text(name, 18)
     payload += b"".join(pack_text(t, 12) for t in ("Segfault", "", "Overclock"))
     payload = (payload + secret.ljust(24, b"\0")).ljust(ce.PAYLOAD_LEN, b"\0")
-    head = ce.RECORD_HEAD.pack(ce.RECORD_FORMAT, 0x40C3, number, kind, 0, 1, 1, number, at, 2, 0, 0)
+    head = ce.RECORD_HEAD.pack(form, 0x40C3, number, kind, 0, 1, 1, number, at, 2, 0, 0)
     body = b"tag data" + ce.CARD_TYPE + payload + b"\xfe" if source == ce.FROM_TAG else payload
-    return head + bytes(ce.PROGRESS_LEN) + bytes([source]) + body
+    if source == ce.FROM_PAYLOAD and form > 2:
+        body = giver.to_bytes(3, "little") + body
+    return head + bytes(ce.RECORD_FORMATS[form]) + bytes([source]) + body
 
 
 def pack(generation, records):
@@ -46,6 +49,35 @@ def test_reads_scanned_and_traded_creatures_in_the_order_of_finds(tmp_path):
     assert (first["name"], first["traits"]) == ("Null-Pointer 7", ["Segfault", "Overclock"])
     assert (first["event"], first["card"], first["secret"]) == ("40C3", "0001", "<b>hi</b>")
     assert creatures[2]["found"] is None
+
+
+@pytest.mark.parametrize("form", [2, 3])
+def test_both_formats_give_the_same_creature(form):
+    first = ce.read_record(record(1))
+    assert ce.read_record(record(1, form=form)) == first
+    assert (first["signature"], first["traded"]) == ("signed", "")
+    traded = ce.read_record(record(1, source=ce.FROM_PAYLOAD, form=form))
+    badge = {2: ce.UNKNOWN_BADGE, 3: "A1B2C3"}[form]
+    assert (traded["signature"], traded["traded"]) == ("", badge)
+    assert {**traded, "signature": "signed", "traded": ""} == first
+
+
+def test_a_pack_with_both_formats(tmp_path):
+    (tmp_path / "p00a.bin").write_bytes(pack(1, [record(1, form=2), record(2, form=3)]))
+    creatures, damaged = ce.read_journal(ce.read_folder(tmp_path))
+    assert ([c["number"] for c in creatures], damaged) == ([1, 2], 0)
+    assert ce.read_record(b"") is None
+    assert ce.read_record(b"\x04" + record(1)[1:]) is None
+
+
+def test_only_scanned_cards_have_the_seal():
+    scanned, traded = record(1), record(2, source=ce.FROM_PAYLOAD)
+    page = ce.page([ce.read_record(scanned)], "x")
+    assert "Signed" in page and "Traded" not in page and "copies" not in page
+    page = ce.page([ce.read_record(traded)], "x")
+    assert "Signed" not in page and "Traded, A1B2C3" in page and "1 of them traded copies" in page
+    unknown = ce.read_record(record(2, source=ce.FROM_PAYLOAD, giver=0))
+    assert unknown["traded"] == ce.UNKNOWN_BADGE
 
 
 def test_the_newest_complete_version_of_a_pack_counts(tmp_path):
@@ -87,7 +119,9 @@ def test_table(tmp_path):
     ce.write_csv(out, [ce.read_record(record(1))])
     text = out.read_text(encoding="utf-8-sig")
     assert "1,Null-Pointer 7,CYBER,40C3,0001,Segfault,Overclock,," in text
-    assert text.rstrip().endswith("signed,yes,<b>hi</b>")
+    assert text.rstrip().endswith("signed,yes,<b>hi</b>,")
+    ce.write_csv(out, [ce.read_record(record(1, source=ce.FROM_PAYLOAD))])
+    assert out.read_text(encoding="utf-8-sig").rstrip().endswith("2,,yes,<b>hi</b>,A1B2C3")
 
 
 class FakePort:

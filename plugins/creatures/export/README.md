@@ -42,6 +42,9 @@ badge.
 ## Good to know
 
 - The page contains the secret texts of the cards, behind a click on each card.
+- A traded copy shows the badge it came from in place of the seal; the table has a
+  column for it.
+- Journals of the versions 0.1.0 and 0.2.0 can be read.
 - Damaged entries are left out, and the script says how many.
 - Cards and pictures belong to MysteryHack and the inventors of the creatures,
   <https://creaturecards.de>.

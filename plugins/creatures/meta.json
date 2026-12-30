@@ -1,6 +1,6 @@
 {
   "id": "creatures",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "krim",
   "icon_bitmap": "00000C301E781E781E786C36F00FF3CF67E60FF01FF81FF81FF80E7000000000",
   "host_api_level_min": "0.9.5",
@@ -12,7 +12,7 @@
         "en": "Creatures"
       },
       "description": {
-        "en": "Journal for creature cards, read with an RC522 reader: pictures, traits, date of each find, favourites, search, an overview of the collection and copies on blank tags. Battles and trades with another badge come on top."
+        "en": "Journal for creature cards, read with an RC522 reader: pictures, traits, date of each find, favourites, search, an overview of the collection and copies on blank tags. Daily battles, battles and swapped copies with another badge, and battles and trades with an original Creature Companion Badge over a cable come on top."
       }
     },
     "strings": {
@@ -107,7 +107,7 @@
         "en": "training point open"
       },
       "detail_keys": {
-        "en": "[Y] Menu  [5] Battle values  [4/6] Browse"
+        "en": "[Y] Menu [3] Battle [5] Values [4/6] Browse"
       },
       "m_picture": {
         "en": "Picture"
@@ -121,14 +121,11 @@
       "m_train": {
         "en": "Train"
       },
-      "m_practice": {
-        "en": "Practice battle"
-      },
       "m_battle": {
         "en": "Battle another badge"
       },
       "m_trade": {
-        "en": "Trade with another badge"
+        "en": "Trade copies with a badge"
       },
       "m_secret": {
         "en": "Secret text"
@@ -157,9 +154,6 @@
       "scissors": {
         "en": "Scissors"
       },
-      "last_round": {
-        "en": "You: {own}  Other: {other}"
-      },
       "wait": {
         "en": "wait {n}"
       },
@@ -185,7 +179,7 @@
         "en": "{name} wants a battle."
       },
       "wants_trade": {
-        "en": "{name} wants to trade."
+        "en": "{name} wants to trade copies."
       },
       "offer_choose": {
         "en": "[4/6] Choose your creature"
@@ -205,14 +199,8 @@
       "lost_keys": {
         "en": "[Y] Try again  [N] Give up"
       },
-      "ask_trade": {
-        "en": "Trade your left creature for the right one?"
-      },
       "trade_keys": {
         "en": "[Y] Trade  [N] Cancel"
-      },
-      "traded": {
-        "en": "Trade complete"
       },
       "r_cancelled": {
         "en": "Cancelled"
@@ -228,9 +216,6 @@
       },
       "r_cheat": {
         "en": "The other badge broke the rules"
-      },
-      "r_same": {
-        "en": "Both creatures are the same"
       },
       "not_found": {
         "en": "No creature with this name."
@@ -284,7 +269,7 @@
         "en": "favourite"
       },
       "values_keys": {
-        "en": "[Y] Battle and trade  [4/6] Browse  [N] Back"
+        "en": "[3] Battle and trade  [4/6] Browse  [N] Back"
       },
       "m_favourite_on": {
         "en": "Mark as favourite"
@@ -297,9 +282,6 @@
       },
       "m_fight": {
         "en": "Battle and trade"
-      },
-      "kept": {
-        "en": "Not stored: you keep your creature"
       },
       "journal": {
         "en": "Creatures"
@@ -315,9 +297,6 @@
       },
       "m_card": {
         "en": "Card details"
-      },
-      "no_original": {
-        "en": "Received by trade, no original card data."
       },
       "hold_target": {
         "en": "Hold a blank NTAG216 to the\nreader. You are asked before\nit is overwritten."
@@ -370,18 +349,275 @@
       "o_event": {
         "en": "creatures from {n} event"
       },
-      "o_places": {
-        "en": "{n} of {all} places used"
+      "sort_daily": {
+        "en": "Sort: not fought today"
+      },
+      "hand_title": {
+        "en": "Winner goes first"
+      },
+      "f_meet": {
+        "en": "{name} appears!"
+      },
+      "f_go": {
+        "en": "Go, {name}!"
+      },
+      "f_ready": {
+        "en": "Rock, paper, scissors ..."
+      },
+      "f_beats": {
+        "en": "{a} beats {b}."
+      },
+      "f_tie": {
+        "en": "Both {a}. Once more!"
+      },
+      "f_you_first": {
+        "en": "You go first!"
+      },
+      "f_first": {
+        "en": "{name} goes first!"
+      },
+      "f_use": {
+        "en": "{name} uses {move}!"
+      },
+      "f_damage": {
+        "en": "{n} damage!"
+      },
+      "f_crit": {
+        "en": "Critical hit! {n} damage!"
+      },
+      "f_shield": {
+        "en": "The shield holds {n} damage!"
+      },
+      "f_block": {
+        "en": "Shield up! It holds {n} damage."
+      },
+      "f_charge": {
+        "en": "Charged up! Each strike does {n} more."
+      },
+      "f_faint": {
+        "en": "{name} is beaten!"
+      },
+      "your_turn": {
+        "en": "YOUR TURN"
+      },
+      "type_bonus": {
+        "en": "{name} has the better type: {stat} +{n}%"
+      },
+      "you_give": {
+        "en": "You give"
+      },
+      "you_get": {
+        "en": "You get"
+      },
+      "m_cable_battle": {
+        "en": "Battle by cable"
+      },
+      "m_cable_trade": {
+        "en": "Trade by cable"
+      },
+      "m_daily": {
+        "en": "Daily battle"
+      },
+      "m_daily_left": {
+        "en": "Daily battles: {n} of {all} left"
+      },
+      "m_stock": {
+        "en": "Load opponents"
+      },
+      "daily_fight": {
+        "en": "Fight"
+      },
+      "daily_watch": {
+        "en": "Let it fight"
+      },
+      "daily_open": {
+        "en": "today: open"
+      },
+      "daily_done": {
+        "en": "today: done"
+      },
+      "daily_no_clock": {
+        "en": "no clock"
+      },
+      "daily_next_keys": {
+        "en": "[Y] Next one  [N] Back"
+      },
+      "clock_unset": {
+        "en": "Set the clock first"
+      },
+      "s_from": {
+        "en": "from creaturecards.de"
+      },
+      "s_fresh": {
+        "en": "Opponents are of today already"
+      },
+      "s_loading": {
+        "en": "Opponents load in the background"
+      },
+      "s_loaded": {
+        "en": "{n} opponents loaded"
+      },
+      "s_failed": {
+        "en": "No opponents loaded, check WiFi"
+      },
+      "ask_leave_trade": {
+        "en": "End the trade?"
+      },
+      "leave_keys": {
+        "en": "[N] Leave"
+      },
+      "again_keys": {
+        "en": "[Y] Try again  [N] Back"
+      },
+      "t_title": {
+        "en": "Trade with badge {id}"
+      },
+      "t_possible": {
+        "en": "You can swap {n} creatures."
+      },
+      "t_possible_one": {
+        "en": "You can swap 1 creature."
+      },
+      "t_none": {
+        "en": "Nothing to swap."
+      },
+      "t_only": {
+        "en": "Only you have {own}, only they have {theirs}."
+      },
+      "t_they_have_all": {
+        "en": "They have all of yours."
+      },
+      "t_you_have_all": {
+        "en": "You have all of theirs."
+      },
+      "t_full": {
+        "en": "The other journal is full."
+      },
+      "t_done": {
+        "en": "Swapped: {n}"
+      },
+      "t_theirs": {
+        "en": "What the other one has"
+      },
+      "t_swaps": {
+        "en": "swaps left: {n}"
+      },
+      "t_list_keys": {
+        "en": "[Y] Take  [2/8] [4/6] Move  [N] Leave"
+      },
+      "t_wait_keys": {
+        "en": "Waiting for the other badge  [N] Leave"
+      },
+      "t_ask": {
+        "en": "Swap these two?"
+      },
+      "t_copies": {
+        "en": "Copies at level 1, you both keep yours."
+      },
+      "t_ask_keys": {
+        "en": "[Y] Swap  [N] Back to the list"
+      },
+      "t_declined": {
+        "en": "The other one does not want this swap"
+      },
+      "r_known": {
+        "en": "You have this creature already"
+      },
+      "c_ask": {
+        "en": "You get a copy without card data and keep yours."
+      },
+      "c_replaces": {
+        "en": "The other badge replaces its creature by yours."
+      },
+      "c_nobody": {
+        "en": "No badge yet"
+      },
+      "c_badges": {
+        "en": "Badges on the cable: {n}"
+      },
+      "c_too_many": {
+        "en": "Too many badges"
+      },
+      "c_countdown": {
+        "en": "Starts in {n}"
+      },
+      "c_gone": {
+        "en": "The other badge left"
+      },
+      "c_changed": {
+        "en": "The other badge changed its creature"
+      },
+      "cable_tip": {
+        "en": "tip: GPIO1"
+      },
+      "cable_sleeve": {
+        "en": "sleeve: GND"
+      },
+      "cable_wiring": {
+        "en": "Cable to the pins of the SAO"
+      },
+      "cable_warning": {
+        "en": "No headphones, no audio devices!"
+      },
+      "sao_busy": {
+        "en": "Another plugin uses the SAO port"
+      },
+      "sao_failed": {
+        "en": "The SAO port does not work"
+      },
+      "traded": {
+        "en": "traded"
+      },
+      "traded_at": {
+        "en": "Traded {date}"
+      },
+      "from_badge": {
+        "en": "from badge {id}"
+      },
+      "from_unknown": {
+        "en": "from another badge"
+      },
+      "traded_by": {
+        "en": "Traded from badge {id}, no original card data."
+      },
+      "traded_by_unknown": {
+        "en": "Traded from another badge, no original card data."
+      },
+      "new_copy": {
+        "en": "TRADED"
+      },
+      "upgraded": {
+        "en": "REAL CARD"
+      },
+      "was_traded": {
+        "en": "was only a traded copy"
+      },
+      "own_badge": {
+        "en": "Badge {id}"
+      },
+      "o_traded": {
+        "en": "{n} traded"
+      },
+      "o_battles": {
+        "en": "Daily battles left: {n}"
+      },
+      "m_sort": {
+        "en": "Sort by"
       }
     }
   },
   "capabilities": {
     "grove": true,
+    "sao": true,
+    "uart": true,
     "i2c_bus": [
       1
     ],
     "vfat": true,
     "ble": true,
+    "wifi": true,
+    "http": true,
+    "prevent_sleep": true,
     "message_types": [
       "application/x-creatures-duel"
     ],

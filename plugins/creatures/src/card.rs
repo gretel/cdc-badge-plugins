@@ -7,6 +7,7 @@
 
 use crate::ndef::{self, Record};
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -22,6 +23,7 @@ pub const SPRITE_SIDE: usize = 38;
 
 const RECORD_TNF: u8 = 4;
 /// First and last record of its message.
+#[cfg(test)]
 const FLAGS_ONLY_RECORD: u8 = 0xC0;
 const RECORD_TYPE: &[u8] = b"mysteryhack.com:cc1";
 
@@ -30,9 +32,13 @@ const KIND_AT: usize = 2;
 const KIND_MASK: u8 = 0x0F;
 const CREATURE_AT: usize = 3;
 const SPRITE: Range<usize> = 9..731;
+pub const SPRITE_LEN: usize = SPRITE.end - SPRITE.start;
 const NAME: Range<usize> = 731..749;
+pub const NAME_LEN: usize = NAME.end - NAME.start;
 const TRAITS: [Range<usize>; 3] = [749..761, 761..773, 773..785];
 const SECRET: Range<usize> = 785..809;
+/// Bytes in front of the secret text.
+pub const FRONT_LEN: usize = SECRET.start;
 const SIGNED: Range<usize> = 0..809;
 const SIGNATURE: Range<usize> = 809..857;
 
@@ -67,6 +73,26 @@ pub enum Error {
     Broken,
 }
 
+/// Number of a badge, of which 24 bits count. 0 for an unknown one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadgeId(pub [u8; 3]);
+
+impl BadgeId {
+    pub const UNKNOWN: Self = Self([0; 3]);
+
+    pub fn from_number(number: u32) -> Self {
+        let [a, b, c, _] = number.to_le_bytes();
+        Self([a, b, c])
+    }
+
+    /// Six hexadecimal digits, `None` for an unknown badge.
+    pub fn text(self) -> Option<String> {
+        let [a, b, c] = self.0;
+        let number = u32::from_le_bytes([a, b, c, 0]);
+        (self != Self::UNKNOWN).then(|| format!("{:06X}", number))
+    }
+}
+
 /// Identity of a creature; two cards with the same id show the same creature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Id {
@@ -76,11 +102,56 @@ pub struct Id {
     pub kind: u8,
 }
 
+impl Id {
+    pub const LEN: usize = 5;
+
+    pub fn to_bytes(self) -> [u8; Self::LEN] {
+        let ([a, b], [c, d]) = (self.event.to_be_bytes(), self.creature.to_be_bytes());
+        [a, b, c, d, self.kind]
+    }
+
+    /// `None` for an unknown type.
+    pub fn from_bytes([a, b, c, d, kind]: [u8; Self::LEN]) -> Option<Self> {
+        (1..=KIND_NAMES.len())
+            .contains(&usize::from(kind))
+            .then_some(Self {
+                event: u16::from_be_bytes([a, b]),
+                creature: u16::from_be_bytes([c, d]),
+                kind,
+            })
+    }
+
+    pub fn kind_name(self) -> &'static str {
+        KIND_NAMES[usize::from(self.kind) - 1]
+    }
+}
+
 /// A payload of the right length with a known type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Card(Box<[u8; PAYLOAD_LEN]>);
 
+/// What a page of the organisers tells about a creature.
+pub struct Facts<'a> {
+    pub id: Id,
+    pub sprite: &'a [u8; SPRITE_LEN],
+    pub name: &'a str,
+    pub traits: [&'a str; 3],
+}
+
 impl Card {
+    pub fn from_facts(facts: &Facts) -> Option<Self> {
+        let mut payload = [0; PAYLOAD_LEN];
+        payload[EVENT_AT..EVENT_AT + 2].copy_from_slice(&facts.id.event.to_be_bytes());
+        payload[KIND_AT] = facts.id.kind;
+        payload[CREATURE_AT..CREATURE_AT + 2].copy_from_slice(&facts.id.creature.to_be_bytes());
+        payload[SPRITE].copy_from_slice(facts.sprite);
+        payload[NAME].copy_from_slice(&pack::<NAME_LEN>(facts.name));
+        for (range, name) in TRAITS.into_iter().zip(facts.traits) {
+            payload[range].copy_from_slice(&pack::<12>(name));
+        }
+        Self::from_payload(&payload)
+    }
+
     /// The creature in the user memory of a tag, read from page 4 on.
     pub fn from_tag(area: &[u8]) -> Result<Self, Error> {
         let message = ndef::find_message(area)
@@ -108,6 +179,7 @@ impl Card {
     }
 
     /// The user memory of a tag with this card alone, filled up with zeros.
+    #[cfg(test)]
     pub fn user_memory(&self) -> Vec<u8> {
         user_memory(RECORD_TYPE, &self.0[..])
     }
@@ -121,8 +193,28 @@ impl Card {
         }
     }
 
+    /// Type for the rules of a battle. The original badge takes the whole byte, so
+    /// a card that uses its upper half has none.
+    pub fn battle_kind(&self) -> Option<u8> {
+        Some(self.0[KIND_AT]).filter(|kind| (1..=KIND_NAMES.len()).contains(&usize::from(*kind)))
+    }
+
+    /// The bytes in front of the secret text.
+    pub fn front(&self) -> &[u8; FRONT_LEN] {
+        const { assert!(FRONT_LEN <= PAYLOAD_LEN) };
+        // The array is longer than its front.
+        self.0.first_chunk().unwrap_or(&[0; FRONT_LEN])
+    }
+
+    /// A card without a secret text and a signature.
+    pub fn from_front(front: &[u8; FRONT_LEN]) -> Option<Self> {
+        let mut payload = [0; PAYLOAD_LEN];
+        payload[..FRONT_LEN].copy_from_slice(front);
+        Self::from_payload(&payload)
+    }
+
     pub fn kind_name(&self) -> &'static str {
-        KIND_NAMES[usize::from(self.id().kind) - 1]
+        self.id().kind_name()
     }
 
     pub fn name(&self) -> String {
@@ -132,6 +224,10 @@ impl Card {
     /// Names of the three moves: strike, block, charge.
     pub fn traits(&self) -> [String; 3] {
         TRAITS.map(|range| unpack(&self.0[range]))
+    }
+
+    pub fn secret_bytes(&self) -> &[u8] {
+        &self.0[SECRET]
     }
 
     /// The secret text; control characters show as a middle dot.
@@ -168,12 +264,6 @@ impl Card {
         Self(payload)
     }
 
-    /// SHA-256 of the part in front of the secret text, which is the same for
-    /// [`Self::without_secret`].
-    pub fn public_digest(&self) -> [u8; 32] {
-        Sha256::digest(&self.0[..SECRET.start]).into()
-    }
-
     /// Whether the organisers signed the card. Slow: about 10 million WASM
     /// instructions.
     pub fn is_genuine(&self) -> bool {
@@ -192,6 +282,7 @@ impl Card {
 }
 
 /// The user memory of a tag with one record.
+#[cfg(test)]
 fn user_memory(kind: &[u8], payload: &[u8]) -> Vec<u8> {
     let mut message = Vec::from([FLAGS_ONLY_RECORD | RECORD_TNF, kind.len() as u8]);
     message.extend((payload.len() as u32).to_be_bytes());
@@ -203,8 +294,24 @@ fn user_memory(kind: &[u8], payload: &[u8]) -> Vec<u8> {
     area
 }
 
+/// Text as [`unpack`] reads it. What is not in the alphabet is left out, what does
+/// not fit is cut off.
+pub fn pack<const N: usize>(text: &str) -> [u8; N] {
+    let mut out = [0; N];
+    let places = text
+        .bytes()
+        .filter_map(|c| ALPHABET.iter().position(|a| *a == c));
+    for (i, place) in places.take(N * 8 / 6).enumerate() {
+        for bit in (0..6).filter(|bit| place >> bit & 1 == 1) {
+            let at = i * 6 + bit;
+            out[at / 8] |= 1 << (at % 8);
+        }
+    }
+    out
+}
+
 /// Text of 6-bit characters in one little-endian number, without outer spaces.
-fn unpack(bytes: &[u8]) -> String {
+pub fn unpack(bytes: &[u8]) -> String {
     let text: Vec<u8> = bytes
         .as_chunks::<3>()
         .0
@@ -221,32 +328,23 @@ fn unpack(bytes: &[u8]) -> String {
 #[cfg(test)]
 pub mod sample {
     use super::*;
-    fn pack(text: &str, out: &mut [u8]) {
-        for (i, c) in text.bytes().enumerate() {
-            let index = ALPHABET.iter().position(|a| *a == c).unwrap();
-            for bit in 0..6 {
-                let at = i * 6 + bit;
-                out[at / 8] |= ((index >> bit & 1) as u8) << (at % 8);
-            }
-        }
-    }
 
     /// An unsigned card of type `kind`; pixel (x, y) has the colour (x + y) % 16.
     pub fn card(creature: u16, kind: u8) -> Card {
         let mut p = [0u8; PAYLOAD_LEN];
         p[..2].copy_from_slice(&0x40C3u16.to_be_bytes());
-        p[KIND_AT] = 0xA0 | kind;
+        p[KIND_AT] = kind;
         p[CREATURE_AT..CREATURE_AT + 2].copy_from_slice(&creature.to_be_bytes());
         for i in 0..SPRITE_SIDE * SPRITE_SIDE {
             let colour = ((i / SPRITE_SIDE + i % SPRITE_SIDE) % 16) as u8;
             p[SPRITE.start + i / 2] |= if i % 2 == 0 { colour << 4 } else { colour };
         }
-        pack("Null-Pointer 7", &mut p[NAME]);
+        p[NAME].copy_from_slice(&pack::<NAME_LEN>("Null-Pointer 7"));
         for (range, name) in TRAITS
             .into_iter()
             .zip(["Segfault", "Guard Page", "Zz9-ABCDEFGHIJKL"])
         {
-            pack(name, &mut p[range]);
+            p[range].copy_from_slice(&pack::<12>(name));
         }
         p[SECRET][..11].copy_from_slice("gr\u{fc}n\n12345".as_bytes());
         Card::from_payload(&p).unwrap()
@@ -268,7 +366,7 @@ mod tests {
             kind: 3,
         };
         assert_eq!(card.id(), id);
-        assert_eq!(card.kind_name(), "CYBER");
+        assert_eq!((card.kind_name(), card.battle_kind()), ("CYBER", Some(3)));
         assert_eq!(card.name(), "Null-Pointer 7");
         assert_eq!(
             card.traits(),
@@ -308,10 +406,13 @@ mod tests {
     #[test]
     fn signature_covers_the_signed_part() {
         let mut good = *sample::card(1, 1).payload();
+        good[KIND_AT] |= 0xA0;
         good[SIGNATURE].copy_from_slice(&TEST_SIGNATURE);
         let signed = |p: &[u8]| Card::from_payload(p).unwrap().is_signed_by(&TEST_KEY);
         assert!(signed(&good));
-        assert!(!Card::from_payload(&good).unwrap().is_genuine());
+        let card = Card::from_payload(&good).unwrap();
+        assert!(!card.is_genuine());
+        assert_eq!((card.id().kind, card.battle_kind()), (1, None));
         for (at, valid) in [
             (0, false),
             (808, false),
@@ -333,7 +434,6 @@ mod tests {
         let public = card.without_secret();
         assert_eq!((public.id(), public.name()), (card.id(), card.name()));
         assert_eq!(public.traits(), card.traits());
-        assert_eq!(public.public_digest(), card.public_digest());
         assert_eq!(public.secret(), "");
         assert!(public.payload()[SECRET.start..].iter().all(|b| *b == 0));
     }
@@ -366,6 +466,32 @@ mod tests {
             Card::from_tag(&area[..500]),
             Err(Error::Ndef(ndef::Error::Truncated))
         );
+    }
+
+    #[test]
+    fn texts_are_packed() {
+        let name = |text: &str| unpack(&pack::<NAME_LEN>(text));
+        assert_eq!(name("Zz9- A"), "Zz9- A");
+        assert_eq!(name("<b>J\u{fc}rgen\n"), "bJrgen");
+        assert_eq!(name(&"x".repeat(99)), "x".repeat(24));
+    }
+
+    #[test]
+    fn a_card_from_facts() {
+        let card = sample::card(0x1234, 3);
+        let traits = card.traits();
+        let facts = Facts {
+            id: card.id(),
+            sprite: card.payload()[SPRITE].try_into().unwrap(),
+            name: &card.name(),
+            traits: [&traits[0], &traits[1], &traits[2]],
+        };
+        let built = Card::from_facts(&facts).unwrap();
+        assert_eq!(built.front(), card.front());
+        assert_eq!(built.secret(), "");
+        assert_eq!(Card::from_front(card.front()), Some(built));
+        assert_eq!(Id::from_bytes(card.id().to_bytes()), Some(card.id()));
+        assert_eq!(Id::from_bytes([1, 2, 3, 4, 9]), None);
     }
 
     #[test]

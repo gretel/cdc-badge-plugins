@@ -79,7 +79,7 @@ examples but still framed as reference implementations. All of them except
 | `webserver` | `net_listen`, `wifi`, `vfat`, `background`, `autoload`, `nvs_namespace` | Serves the files of its vFAT folder over HTTP on port 80, off until switched on in the plugin. |
 | `qr_totp` | `grove`, `uart`, `key_access`, `vcard`, `provides` (`qr_scan`) | Reader for QR, Data Matrix, PDF417 and barcodes with a GM60 or GM6x UART scanner on the Grove pins (GV0/GV1): list of the last 50 codes with text view and QR display, import of vCard and MECARD contacts, `otpauth://totp/` codes into the 2FA store through the firmware's consent screen (Y and badge PIN), scanner settings with LED ring animations (see `plugins/qr_totp/README.md`). |
 | `rfid` | `grove`, `i2c_bus` (1), `vfat`, `vcard` | Reader for RFID and NFC tags of ISO 14443 A with an MFRC522 reader such as the M5Stack RFID unit on the Grove or SAO port: kind, NDEF content and raw data of a tag, stored dumps, and writing of the own contact, links, texts and dumps to NTAG, Ultralight and MIFARE Classic tags (see `plugins/rfid/README.md`). |
-| `creatures` | `grove`, `i2c_bus` (1), `vfat`, `ble`, `message_types`, `nvs_namespace` | Journal for the creature cards of [creaturecards.de](https://creaturecards.de), read with an MFRC522 reader on the Grove or SAO port: pictures, date of each find, favourites, search, an overview of the collection, full card data and copies on blank NTAG216 tags. Training, practice battles, and battles and trades with another badge over Bluetooth come on top. An independent rebuild, not made or endorsed by the makers MysteryHack (see `plugins/creatures/README.md`). |
+| `creatures` | `grove`, `sao`, `uart`, `i2c_bus` (1), `vfat`, `ble`, `wifi`, `http`, `prevent_sleep`, `message_types`, `nvs_namespace` | Journal for the creature cards of [creaturecards.de](https://creaturecards.de), read with an MFRC522 reader on the Grove or SAO port: pictures, date of each find, favourites, search, an overview of the collection, full card data and copies on blank NTAG216 tags. Daily battles, also against creatures loaded from creaturecards.de, training, battles and swapped copies with another badge over Bluetooth, and battles and trades with an original 40C3 Creature Companion Badge over a cable at the SAO port come on top. An independent rebuild with the rules of the original, not made or endorsed by the makers MysteryHack (see `plugins/creatures/README.md`). |
 | `wallet` | `vfat`, `provides` (`wallet_add`) | Shows passes and tickets (`.pkpass`) and scanned codes as drawn cards with their QR, Aztec, PDF417 or Code 128 code; takes codes from `qr_totp` and has commands for `PLUGIN CMD` (see `plugins/wallet/README.md`). |
 | `name_badge` | `prevent_sleep`, `nvs_namespace` | Animated name tag: one line of text with eight rotating e-paper effects. |
 | `snake` | `nvs_namespace` | Snake with animated sprites, 5 speed levels and a high score per level. |
@@ -192,11 +192,11 @@ package on crates.io.
 | `hybrid-array` | 0.4.16 | MIT OR Apache-2.0 | creatures, matrix, ssh |
 | `inout` | 0.1.4 | MIT OR Apache-2.0 | ssh |
 | `inout` | 0.2.6 | MIT OR Apache-2.0 | matrix, ssh |
-| `itoa` | 1.0.19 | MIT OR Apache-2.0 | congress, home_assistant, llm_chat, matrix |
+| `itoa` | 1.0.19 | MIT OR Apache-2.0 | congress, creatures, home_assistant, llm_chat, matrix |
 | `libm` | 0.2.16 | MIT | sci_calc |
 | `log` | 0.4.35 | MIT OR Apache-2.0 | ssh |
 | `matrix-pickle` | 0.2.3 | Apache-2.0 | matrix |
-| `memchr` | 2.8.4 | Unlicense OR MIT | congress, home_assistant, llm_chat, matrix |
+| `memchr` | 2.8.4 | Unlicense OR MIT | congress, creatures, home_assistant, llm_chat, matrix |
 | `num-traits` | 0.2.19 | MIT OR Apache-2.0 | creatures |
 | `p192` | 0.14.0-rc.15 | Apache-2.0 OR MIT | creatures |
 | `poly1305` | 0.9.1 | Apache-2.0 OR MIT | matrix, ssh |
@@ -207,10 +207,10 @@ package on crates.io.
 | `rand_core` | 0.10.1 | MIT OR Apache-2.0 | creatures, matrix, ssh |
 | `rfc6979` | 0.6.0 | Apache-2.0 OR MIT | creatures |
 | `sec1` | 0.8.1 | Apache-2.0 OR MIT | creatures |
-| `serde` | 1.0.230 | MIT OR Apache-2.0 | congress, home_assistant, llm_chat, matrix |
+| `serde` | 1.0.230 | MIT OR Apache-2.0 | congress, creatures, home_assistant, llm_chat, matrix |
 | `serde_bytes` | 0.11.19 | MIT OR Apache-2.0 | matrix |
-| `serde_core` | 1.0.230 | MIT OR Apache-2.0 | congress, home_assistant, llm_chat, matrix |
-| `serde_json` | 1.0.157 | MIT OR Apache-2.0 | congress, home_assistant, llm_chat, matrix |
+| `serde_core` | 1.0.230 | MIT OR Apache-2.0 | congress, creatures, home_assistant, llm_chat, matrix |
+| `serde_json` | 1.0.157 | MIT OR Apache-2.0 | congress, creatures, home_assistant, llm_chat, matrix |
 | `serdect` | 0.4.3 | Apache-2.0 OR MIT | matrix |
 | `sha2` | 0.11.3 | MIT OR Apache-2.0 | creatures, matrix, ssh |
 | `signature` | 3.0.0 | Apache-2.0 OR MIT | creatures, matrix, ssh |
@@ -225,11 +225,14 @@ package on crates.io.
 | `wnaf` | 0.14.1 | Apache-2.0 OR MIT | creatures |
 | `x25519-dalek` | 3.0.0 | BSD-3-Clause | matrix, ssh |
 | `zeroize` | 1.9.2 | Apache-2.0 OR MIT | creatures, matrix, ssh |
-| `zmij` | 1.0.23 | MIT | congress, home_assistant, llm_chat, matrix |
+| `zmij` | 1.0.23 | MIT | congress, creatures, home_assistant, llm_chat, matrix |
 
 `creatures` also contains the card format, type names, palettes and public key of
 [creature-code](https://codeberg.org/Mysteryhack/creature-code), MIT, Copyright (c) 2026 Mysteryhack;
 the license text is in [`plugins/creatures/README.md`](plugins/creatures/README.md#license).
+Its rules and the protocol of its cable are ported from
+[creature-fw](https://codeberg.org/Mysteryhack/creature-fw) (commit 6d56a14), GPL-3.0-or-later,
+Copyright (C) 2026 MysteryHack.
 
 The firmware and the web flasher of CDC Badge OS list their own third-party code on the
 [Third-party licenses](https://krim404.github.io/cdc-badge-os/dev/third-party-licenses/) page.

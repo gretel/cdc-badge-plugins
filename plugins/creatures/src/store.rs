@@ -2,23 +2,28 @@
 //! \brief The journal of collected creatures. The list is in memory, cards and
 //!        original tags stay in the packs. Pure, host-testable.
 
-use crate::card::{Card, Id, KIND_NAMES};
+use crate::card::{BadgeId, Card, Id, KIND_NAMES};
 use crate::original::{self, Original};
 use crate::pack::{Failed, Files, Packs, PACKS, RECORD_MAX, SLOTS};
 use crate::rules::{take, Creature, Progress, TEAM_SLOTS};
+use crate::swap::Listed;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 
-/// Most creatures.
+/// Places for creatures.
 pub const MAX_ENTRIES: usize = PACKS * SLOTS;
 
 /// Record: format, id (event u16, creature u16, type), team and favourite (0 or
 /// 1 each), signature (index in [`SIGNATURES`]), number, Unix time of the first scan
-/// (i64), scans, wins, losses (u16 each), progress, source, then the original
-/// tag or the payload of the card. Numbers are little-endian.
-const FORMAT: u8 = 2;
-const HEAD_LEN: usize = 26 + Progress::LEN;
+/// (i64), scans, wins, losses, day of the last daily battle (u16 each), traits of
+/// the creature, source, then the original tag, or the giver and the payload of the
+/// card. Numbers are little-endian.
+const FORMAT: u8 = 3;
+/// Like [`FORMAT`], but without the day and the giver, and with the progress in
+/// place of the traits. Released with version 0.1.0; a save turns it into [`FORMAT`].
+const FORMAT_0_1: u8 = 2;
+const HEAD_LEN: usize = 28 + Creature::TRAITS_LEN;
 const SIGNATURES: [Option<bool>; 3] = [None, Some(true), Some(false)];
 const FROM_PAYLOAD: u8 = 0;
 const FROM_TAG: u8 = 1;
@@ -28,6 +33,8 @@ const _: () = assert!(HEAD_LEN + original::LEN_MAX <= RECORD_MAX);
 pub enum Error {
     /// The journal has [`MAX_ENTRIES`] creatures.
     Full,
+    /// The creature is already there.
+    Known,
     /// A file could not be read or written. Nothing changed.
     Storage,
 }
@@ -38,20 +45,39 @@ impl From<Failed> for Error {
     }
 }
 
+/// Where a creature comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// Its card was scanned.
+    Card(Original),
+    /// A copy that this badge gave.
+    Traded(BadgeId),
+}
+
+/// What a scan changed in the journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    New,
+    /// The creature was only a traded one before.
+    Upgraded,
+    /// The card was scanned before.
+    Known,
+}
+
 /// A creature with all that is stored of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub creature: Creature,
-    /// The scanned tag, `None` for a creature received by trade.
-    pub original: Option<Original>,
+    pub source: Source,
     /// Place in the order of finds, from 1 on. It stays when others are deleted.
     pub number: u16,
-    /// Unix time, 0 when the clock was not set.
+    /// Unix time of the first scan, or of the trade. 0 when the clock was not set.
     pub first_scan: i64,
-    /// Scans and trades that brought the creature.
     pub scans: u16,
     pub wins: u16,
     pub losses: u16,
+    /// Local day of the last daily battle, in days since 1970. 0 for none.
+    pub fought: u16,
     pub in_team: bool,
     pub favourite: bool,
     /// Whether the organisers signed the card, `None` until it was checked.
@@ -59,15 +85,16 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn new(creature: Creature, number: u16, at: i64) -> Self {
+    fn new(creature: Creature, source: Source, number: u16, at: i64) -> Self {
         Self {
             creature,
-            original: None,
+            source,
             number,
             first_scan: at,
             scans: 0,
             wins: 0,
             losses: 0,
+            fought: 0,
             in_team: false,
             favourite: false,
             genuine: None,
@@ -76,6 +103,11 @@ impl Entry {
 
     pub fn id(&self) -> Id {
         self.creature.card.id()
+    }
+
+    /// Uses the daily battle of the day `today`. `false` when that was done.
+    pub fn use_daily_battle(&mut self, today: u16) -> bool {
+        core::mem::replace(&mut self.fought, today) != today
     }
 
     /// Counts a battle that gave `points` and returns the number of levels
@@ -90,27 +122,45 @@ impl Entry {
         self.creature.progress.add_xp(points)
     }
 
-    /// User memory for a copy: that of the original tag, or one rebuilt from
-    /// the card.
-    pub fn user_memory(&self) -> Vec<u8> {
-        self.original
-            .as_ref()
-            .and_then(Original::area)
-            .unwrap_or_else(|| self.creature.card.user_memory())
+    /// The scanned tag, `None` for a traded creature.
+    pub fn original(&self) -> Option<&Original> {
+        match &self.source {
+            Source::Card(original) => Some(original),
+            Source::Traded(_) => None,
+        }
     }
 
-    fn set_original(&mut self, newer: Original) {
-        match &mut self.original {
-            Some(original) => original.complete_with(newer),
-            None => self.original = Some(newer),
+    /// The badge that gave the copy, `None` for a scanned one.
+    pub fn giver(&self) -> Option<BadgeId> {
+        match self.source {
+            Source::Card(_) => None,
+            Source::Traded(giver) => Some(giver),
         }
-        let area = self.original.as_ref().and_then(Original::area);
+    }
+
+    /// Takes the tag of a scan at the time `at`.
+    fn scanned(&mut self, card: Card, newer: Original, at: i64) -> Found {
+        let mut found = Found::Known;
+        match &mut self.source {
+            Source::Card(original) => {
+                original.complete_with(newer);
+                self.scans = self.scans.saturating_add(1);
+            }
+            Source::Traded(_) => {
+                self.source = Source::Card(newer);
+                (self.first_scan, self.scans, self.genuine) = (at, 1, None);
+                self.creature.card = card;
+                found = Found::Upgraded;
+            }
+        }
+        let area = self.original().and_then(Original::area);
         if let Some(card) = area.and_then(|a| Card::from_tag(&a).ok()) {
             if card != self.creature.card {
                 self.creature.card = card;
                 self.genuine = None;
             }
         }
+        found
     }
 
     fn to_bytes(&self) -> Vec<u8> {
@@ -130,14 +180,16 @@ impl Entry {
         for count in [self.scans, self.wins, self.losses] {
             out.extend(count.to_le_bytes());
         }
-        out.extend(self.creature.progress.to_bytes());
-        match &self.original {
-            Some(original) => {
+        out.extend(self.fought.to_le_bytes());
+        out.extend(self.creature.traits_to_bytes());
+        match &self.source {
+            Source::Card(original) => {
                 out.push(FROM_TAG);
                 out.extend(original.to_bytes());
             }
-            None => {
+            Source::Traded(giver) => {
                 out.push(FROM_PAYLOAD);
+                out.extend(giver.0);
                 out.extend(self.creature.card.payload());
             }
         }
@@ -146,8 +198,9 @@ impl Entry {
 
     /// `None` for damaged bytes or another format.
     fn from_bytes(mut bytes: &[u8]) -> Option<Self> {
-        let id = record_id(bytes)?;
-        let [_, _, _, _, _, _, team @ (0 | 1), favourite @ (0 | 1), signature] = take(&mut bytes)?
+        let (id, record) = (record_id(bytes)?, bytes);
+        let [format, _, _, _, _, _, team @ (0 | 1), favourite @ (0 | 1), signature] =
+            take(&mut bytes)?
         else {
             return None;
         };
@@ -155,23 +208,44 @@ impl Entry {
         let first_scan = i64::from_le_bytes(take(&mut bytes)?);
         let mut count = || take(&mut bytes).map(u16::from_le_bytes);
         let (scans, wins, losses) = (count()?, count()?, count()?);
-        let progress = Progress::from_bytes(take(&mut bytes)?)?;
-        let (card, original) = match take(&mut bytes)? {
-            [FROM_PAYLOAD] => (Card::from_payload(bytes)?, None),
+        let is_old = format == FORMAT_0_1;
+        let fought = if is_old { 0 } else { count()? };
+        let progress = Progress::from_bytes(*bytes.first_chunk()?)?;
+        let traits_len = if is_old {
+            Progress::LEN
+        } else {
+            Creature::TRAITS_LEN
+        };
+        let (traits, rest) = bytes.split_at_checked(traits_len)?;
+        bytes = rest;
+        let (card, source) = match take(&mut bytes)? {
+            [FROM_PAYLOAD] => {
+                let giver = if is_old { [0; 3] } else { take(&mut bytes)? };
+                (Card::from_payload(bytes)?, Source::Traded(BadgeId(giver)))
+            }
             [FROM_TAG] => {
                 let original = Original::from_bytes(bytes)?;
-                (Card::from_tag(&original.area()?).ok()?, Some(original))
+                let card = Card::from_tag(&original.area()?).ok()?;
+                (card, Source::Card(original))
             }
             _ => return None,
         };
+        let creature = match traits.try_into() {
+            Ok(traits) => Creature::from_traits(traits, card)?,
+            Err(_) => Creature {
+                progress,
+                ..Creature::fresh(card, hash(record))
+            },
+        };
         let entry = Self {
-            creature: Creature { card, progress },
-            original,
+            creature,
+            source,
             number,
             first_scan,
             scans,
             wins,
             losses,
+            fought,
             in_team: team == 1,
             favourite: favourite == 1,
             genuine: *SIGNATURES.get(usize::from(signature))?,
@@ -180,9 +254,17 @@ impl Entry {
     }
 }
 
+/// FNV-1a. The fingerprint of a creature from a record without one, so it stays
+/// the same until the record is saved.
+fn hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |sum, byte| {
+        (sum ^ u64::from(*byte)).wrapping_mul(0x100_0000_01B3)
+    })
+}
+
 /// Id of the creature in a record.
 fn record_id(record: &[u8]) -> Option<Id> {
-    let [FORMAT, a, b, c, d, kind, ..] = *record else {
+    let [FORMAT | FORMAT_0_1, a, b, c, d, kind, ..] = *record else {
         return None;
     };
     Some(Id {
@@ -201,9 +283,13 @@ pub struct Head {
     pub first_scan: i64,
     pub scans: u16,
     pub level: u8,
+    /// Like [`Entry::fought`].
+    pub fought: u16,
     pub in_team: bool,
     pub favourite: bool,
     pub genuine: Option<bool>,
+    /// A copy of another badge.
+    pub traded: bool,
     pack: u8,
 }
 
@@ -216,9 +302,11 @@ impl Head {
             first_scan: entry.first_scan,
             scans: entry.scans,
             level: entry.creature.progress.level(),
+            fought: entry.fought,
             in_team: entry.in_team,
             favourite: entry.favourite,
             genuine: entry.genuine,
+            traded: entry.giver().is_some(),
             pack: pack as u8,
         }
     }
@@ -233,16 +321,19 @@ pub enum Sort {
     Event,
     Favourites,
     Level,
+    /// Creatures that may still fight today first.
+    Daily,
 }
 
 impl Sort {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Newest,
         Self::Name,
         Self::Kind,
         Self::Event,
         Self::Favourites,
         Self::Level,
+        Self::Daily,
     ];
 }
 
@@ -250,6 +341,9 @@ impl Sort {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Overview<'a> {
     pub creatures: usize,
+    /// Those of them that are copies of other badges. Signatures, scans and times
+    /// count for the scanned ones only.
+    pub traded: usize,
     pub events: usize,
     /// Creatures of each type, in the order of `card::KIND_NAMES`.
     pub kinds: [usize; KIND_NAMES.len()],
@@ -290,6 +384,15 @@ impl Journal {
 
     pub fn heads(&self) -> &[Head] {
         &self.heads
+    }
+
+    /// The creatures for a trade, in the order of their ids.
+    pub fn listed(&self) -> Vec<Listed> {
+        let listed = |h: &Head| Listed {
+            id: h.id,
+            name: h.name.clone(),
+        };
+        self.heads.iter().map(listed).collect()
     }
 
     fn find(&self, id: Id) -> Result<usize, usize> {
@@ -365,51 +468,45 @@ impl Journal {
         Ok(())
     }
 
-    /// Adds a scanned card at level 1, or counts one more scan and adds what
-    /// was missing of its tag.
+    /// Adds a scanned card at level 1. A known creature counts one more scan and
+    /// gets what was missing of its tag; a traded one becomes a scanned one and
+    /// keeps what it gained. `random` is any number.
     pub fn scan(
         &mut self,
         files: &impl Files,
         card: Card,
         original: Original,
         at: i64,
-    ) -> Result<Entry, Error> {
-        let progress = Progress::at_level(1);
-        self.add(files, Creature { card, progress }, Some(original), at)
-    }
-
-    /// Adds a creature of another badge. One that is already here keeps the
-    /// higher level.
-    pub fn receive(
-        &mut self,
-        files: &impl Files,
-        creature: Creature,
-        at: i64,
-    ) -> Result<Entry, Error> {
-        self.add(files, creature, None, at)
-    }
-
-    fn add(
-        &mut self,
-        files: &impl Files,
-        creature: Creature,
-        original: Option<Original>,
-        at: i64,
-    ) -> Result<Entry, Error> {
-        let id = creature.card.id();
-        let progress = creature.progress;
-        let mut entry = match self.head(id) {
-            Some(_) => self.load(files, id).ok_or(Error::Storage)?,
-            None => Entry::new(creature, self.next_number(), at),
+        random: u64,
+    ) -> Result<(Entry, Found), Error> {
+        let id = card.id();
+        let (entry, found) = if self.head(id).is_some() {
+            let mut entry = self.load(files, id).ok_or(Error::Storage)?;
+            let found = entry.scanned(card, original, at);
+            (entry, found)
+        } else {
+            let creature = Creature::fresh(card, random);
+            let source = Source::Card(original);
+            let mut entry = Entry::new(creature, source, self.next_number(), at);
+            entry.scans = 1;
+            (entry, Found::New)
         };
-        entry.scans = entry.scans.saturating_add(1);
-        let rank = |p: &Progress| (p.level(), p.xp());
-        if rank(&progress) > rank(&entry.creature.progress) {
-            entry.creature.progress = progress;
+        self.save(files, &entry)?;
+        Ok((entry, found))
+    }
+
+    /// Adds a copy that the badge `giver` gave.
+    pub fn add_traded(
+        &mut self,
+        files: &impl Files,
+        creature: Creature,
+        giver: BadgeId,
+        at: i64,
+    ) -> Result<Entry, Error> {
+        if self.head(creature.card.id()).is_some() {
+            return Err(Error::Known);
         }
-        if let Some(original) = original {
-            entry.set_original(original);
-        }
+        let entry = Entry::new(creature, Source::Traded(giver), self.next_number(), at);
         self.save(files, &entry)?;
         Ok(entry)
     }
@@ -419,9 +516,15 @@ impl Journal {
         self.heads.iter().filter(|h| h.in_team).count() < TEAM_SLOTS
     }
 
+    /// Creatures that may still have their daily battle on the day `today`.
+    pub fn open_battles(&self, today: u16) -> usize {
+        self.heads.iter().filter(|h| h.fought != today).count()
+    }
+
     /// Ids of the creatures with `search` in their name, in the order `sort`:
-    /// the newest, the favourites or the highest level first.
-    pub fn sorted(&self, sort: Sort, search: &str) -> Vec<Id> {
+    /// the newest, the favourites or the highest level first. `today` is a day like
+    /// [`Entry::fought`].
+    pub fn sorted(&self, sort: Sort, search: &str, today: Option<u16>) -> Vec<Id> {
         let search = search.to_lowercase();
         let found = |h: &&Head| h.name.to_lowercase().contains(&search);
         let mut heads: Vec<&Head> = self.heads.iter().filter(found).collect();
@@ -433,6 +536,7 @@ impl Journal {
             Sort::Event => {}
             Sort::Favourites => heads.sort_by_key(|h| (!h.favourite, Reverse(h.number))),
             Sort::Level => heads.sort_by_key(|h| Reverse(h.level)),
+            Sort::Daily => heads.sort_by_key(|h| (Some(h.fought) == today, Reverse(h.number))),
         }
         heads.into_iter().map(|h| h.id).collect()
     }
@@ -442,17 +546,15 @@ impl Journal {
         for head in &self.heads {
             kinds[usize::from(head.id.kind) - 1] += 1;
         }
-        let dated = || self.heads.iter().filter(|h| h.first_scan > 0);
+        let scanned = || self.heads.iter().filter(|h| !h.traded);
+        let dated = || scanned().filter(|h| h.first_scan > 0);
         Overview {
             creatures: self.heads.len(),
+            traded: self.heads.iter().filter(|h| h.traded).count(),
             events: self.heads.chunk_by(|a, b| a.id.event == b.id.event).count(),
             kinds,
-            signed: self
-                .heads
-                .iter()
-                .filter(|h| h.genuine == Some(true))
-                .count(),
-            scans: self.heads.iter().map(|h| u32::from(h.scans)).sum(),
+            signed: scanned().filter(|h| h.genuine == Some(true)).count(),
+            scans: scanned().map(|h| u32::from(h.scans)).sum(),
             first: dated().min_by_key(|h| h.first_scan),
             latest: dated().max_by_key(|h| h.first_scan),
         }
@@ -469,7 +571,7 @@ mod tests {
 
     fn scan(j: &mut Journal, files: &Memory, card: Card, at: i64) -> Result<Entry, Error> {
         let original = original(&card);
-        j.scan(files, card, original, at)
+        Ok(j.scan(files, card, original, at, 7)?.0)
     }
 
     /// The journal after a restart, and its damaged records.
@@ -503,23 +605,149 @@ mod tests {
         assert_eq!(files.list().len(), 1);
     }
 
-    #[test]
-    fn a_received_creature_keeps_the_higher_level() {
-        let (mut j, files) = (Journal::new(), Memory::default());
-        for (level, kept) in [(5, 5), (3, 5), (30, 30)] {
-            let creature = Creature {
-                card: card(1, 1),
-                progress: Progress::at_level(level),
-            };
-            let entry = j.receive(&files, creature, 0).unwrap();
-            assert_eq!(entry.creature.progress.level(), kept);
-            assert_eq!(entry.original, None);
-            assert_eq!(Card::from_tag(&entry.user_memory()), Ok(card(1, 1)));
+    const GIVER: BadgeId = BadgeId([0xC3, 0xB2, 0xA1]);
+
+    fn copy(id: u16, level: u8) -> Creature {
+        Creature {
+            progress: Progress::at_level(level),
+            ..Creature::fresh(card(id, 1), level.into())
         }
-        // A scan of the card brings the tag.
-        let entry = scan(&mut j, &files, card(1, 1), 0).unwrap();
-        assert_eq!(entry.original, Some(original(&card(1, 1))));
-        assert_eq!(entry.creature.progress.level(), 30);
+    }
+
+    #[test]
+    fn a_traded_creature_names_the_badge_that_gave_it() {
+        let (mut j, files) = (Journal::new(), Memory::default());
+        let traded = j.add_traded(&files, copy(1, 5), GIVER, 9).unwrap();
+        assert_eq!((&traded.creature, traded.first_scan), (&copy(1, 5), 9));
+        assert_eq!((traded.number, traded.scans), (1, 0));
+        let (j, _) = restart(&files);
+        let entry = j.load(&files, card(1, 1).id()).unwrap();
+        assert_eq!(entry.giver(), Some(GIVER));
+        assert_eq!(GIVER.text().as_deref(), Some("A1B2C3"));
+        assert!(entry.original().is_none() && j.heads()[0].traded);
+        // A badge that gives the copy to a third one is its giver there.
+        let (mut third, files) = (Journal::new(), Memory::default());
+        let other = BadgeId::from_number(0xAB);
+        let entry = third.add_traded(&files, entry.creature, other, 9).unwrap();
+        assert_eq!(other.text().as_deref(), Some("0000AB"));
+        assert_eq!(entry.giver(), Some(other));
+    }
+
+    #[test]
+    fn a_trade_never_changes_a_known_creature() {
+        let (mut j, files) = (Journal::new(), Memory::default());
+        let mut before = scan(&mut j, &files, card(1, 1), 5).unwrap();
+        before.genuine = Some(true);
+        j.save(&files, &before).unwrap();
+        j.add_traded(&files, copy(2, 1), GIVER, 9).unwrap();
+        for id in [1, 2] {
+            let refused = j.add_traded(&files, copy(id, 90), BadgeId::UNKNOWN, 10);
+            assert_eq!(refused, Err(Error::Known));
+        }
+        let (j, _) = restart(&files);
+        assert_eq!(j.load(&files, before.id()), Some(before));
+        let traded = j.load(&files, card(2, 1).id()).unwrap();
+        assert_eq!((traded.giver(), traded.first_scan), (Some(GIVER), 9));
+    }
+
+    #[test]
+    fn the_card_of_a_traded_creature_makes_it_a_find() {
+        let (mut j, files) = (Journal::new(), Memory::default());
+        scan(&mut j, &files, card(7, 1), 5).unwrap();
+        let mut traded = j.add_traded(&files, copy(1, 42), GIVER, 9).unwrap();
+        assert!(traded.creature.progress.train(Stat::Block));
+        traded.favourite = true;
+        j.save(&files, &traded).unwrap();
+        let tag = original(&card(1, 1));
+        let found = j.scan(&files, card(1, 1), tag.clone(), 77, 8).unwrap();
+        let expected = Entry {
+            source: Source::Card(tag),
+            first_scan: 77,
+            scans: 1,
+            ..traded
+        };
+        assert_eq!(found, (expected.clone(), Found::Upgraded));
+        let (mut j, _) = restart(&files);
+        assert_eq!(j.load(&files, expected.id()), Some(expected.clone()));
+        assert!(!j.head(expected.id()).unwrap().traded);
+        let again = scan(&mut j, &files, card(1, 1), 99).unwrap();
+        assert_eq!((again.scans, again.first_scan), (2, 77));
+    }
+
+    /// The record of an entry as version 0.1.0 wrote it.
+    fn old_record(entry: &Entry) -> Vec<u8> {
+        let mut record = entry.to_bytes();
+        record[0] = FORMAT_0_1;
+        record.drain(25..27);
+        let progress_end = 25 + Progress::LEN;
+        record.drain(progress_end..25 + Creature::TRAITS_LEN);
+        if record[progress_end] == FROM_PAYLOAD {
+            record.drain(progress_end + 1..progress_end + 4);
+        }
+        record
+    }
+
+    #[test]
+    fn records_of_the_first_version_are_converted() {
+        let tag = Source::Card(original(&card(1, 1)));
+        let mut scanned = Entry::new(copy(1, 34), tag, 5, 99);
+        assert!(scanned.creature.progress.train(Stat::Charge));
+        (scanned.scans, scanned.wins, scanned.losses) = (3, 2, 1);
+        (scanned.genuine, scanned.favourite, scanned.in_team) = (Some(true), true, true);
+        let mut traded = Entry::new(copy(2, 7), Source::Traded(BadgeId::UNKNOWN), 6, 98);
+        traded.scans = 2;
+        let files = Memory::default();
+        let records = [&scanned, &traded].map(old_record);
+        Packs::new().write(&files, 0, &records).unwrap();
+        let (mut j, lost) = restart(&files);
+        assert_eq!((j.heads().len(), lost), (2, 0));
+        for (mut expected, record) in [scanned, traded].into_iter().zip(&records) {
+            let entry = j.load(&files, expected.id()).unwrap();
+            expected.creature.fingerprint = hash(record);
+            assert_eq!(entry, expected);
+            // After the first save the pack holds records of both formats.
+            j.save(&files, &entry).unwrap();
+            assert_eq!(restart(&files).0.load(&files, entry.id()), Some(entry));
+        }
+        assert_eq!(restart(&files).1, 0);
+        for record in &records {
+            for len in 0..record.len() {
+                assert_eq!(Entry::from_bytes(&record[..len]), None);
+            }
+        }
+    }
+
+    /// CREATURES_FOLDER names a copy of the files of a badge with version 0.1.0.
+    #[test]
+    #[ignore = "needs the files of a badge"]
+    fn a_real_journal_is_converted() {
+        let files = Memory::default();
+        let folder = std::env::var("CREATURES_FOLDER").unwrap();
+        for file in std::fs::read_dir(folder).unwrap() {
+            let path = file.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().into();
+            let data = std::fs::read(&path).unwrap();
+            files.files.borrow_mut().insert(name, data);
+        }
+        let mut raw = Vec::new();
+        for pack in Packs::stored(&files) {
+            raw.extend(Packs::new().open(&files, pack).0);
+        }
+        let (mut j, lost) = restart(&files);
+        assert_eq!((j.heads().len(), lost), (raw.len(), 0));
+        let load = |j: &Journal, record: &[u8]| j.load(&files, record_id(record).unwrap()).unwrap();
+        let before: Vec<Entry> = raw.iter().map(|record| load(&j, record)).collect();
+        for (entry, record) in before.iter().zip(&raw) {
+            assert!(old_record(entry) == *record, "number {}", entry.number);
+            j.save(&files, entry).unwrap();
+        }
+        let (j, lost) = restart(&files);
+        assert_eq!((j.heads().len(), lost), (raw.len(), 0));
+        for (entry, record) in before.iter().zip(&raw) {
+            assert!(load(&j, record) == *entry, "number {}", entry.number);
+            assert_eq!(entry.to_bytes()[0], FORMAT);
+        }
+        println!("{} creatures", raw.len());
     }
 
     #[test]
@@ -527,7 +755,7 @@ mod tests {
         let (mut j, files) = (Journal::new(), Memory::default());
         let mut partly = original(&card(8, 1));
         partly.pages[227] = None;
-        j.scan(&files, card(8, 1), partly.clone(), 5).unwrap();
+        j.scan(&files, card(8, 1), partly.clone(), 5, 0).unwrap();
         scan(&mut j, &files, card(7, 2), 1_798_500_000).unwrap();
         change(&mut j, &files, card(7, 2).id(), |e| {
             e.finish_battle(true, 100);
@@ -544,18 +772,14 @@ mod tests {
             assert_eq!(Entry::from_bytes(&entry.to_bytes()), Some(entry));
         }
         let entry = restored.load(&files, card(8, 1).id()).unwrap();
-        assert_eq!(entry.original, Some(partly));
+        assert_eq!(entry.original(), Some(&partly));
     }
 
     #[test]
     fn damaged_records_never_panic() {
-        let creature = |level| Creature {
-            card: card(1, 1),
-            progress: Progress::at_level(level),
-        };
-        let mut tagged = Entry::new(creature(20), 1, 1);
-        tagged.set_original(original(&card(1, 1)));
-        for entry in [Entry::new(creature(20), 1, 1), tagged] {
+        let tag = Source::Card(original(&card(1, 1)));
+        for source in [Source::Traded(GIVER), tag] {
+            let entry = Entry::new(copy(1, 20), source, 1, 1);
             let good = entry.to_bytes();
             for len in 0..good.len() {
                 assert_eq!(Entry::from_bytes(&good[..len]), None);
@@ -567,7 +791,6 @@ mod tests {
                     bad[at] ^= flip;
                     if let Some(e) = Entry::from_bytes(&bad) {
                         e.creature.stats();
-                        e.user_memory();
                         e.to_bytes();
                     }
                 }
@@ -581,7 +804,7 @@ mod tests {
         for i in 0..MAX_ENTRIES as u16 {
             scan(&mut j, &files, card(i, 1), 5).unwrap();
         }
-        assert_eq!(files.quota(), 124);
+        assert_eq!(files.quota(), 118);
         let new = card(9999, 1);
         assert!(!j.has_room(new.id()) && j.has_room(card(3, 1).id()));
         assert_eq!(scan(&mut j, &files, new.clone(), 0), Err(Error::Full));
@@ -591,6 +814,20 @@ mod tests {
         let (restored, lost) = restart(&files);
         assert_eq!((restored.heads(), lost), (j.heads(), 0));
         assert!(j.heads().is_sorted_by_key(|h| h.id));
+        // Version 0.1.0 filled more packs; these are still read and changed.
+        let late = copy(8888, 3);
+        let entry = Entry::new(late, Source::Traded(GIVER), 999, 1);
+        Packs::new().write(&files, 61, &[entry.to_bytes()]).unwrap();
+        let (mut j, lost) = restart(&files);
+        assert_eq!((j.heads().len(), lost), (MAX_ENTRIES + 1, 0));
+        change(&mut j, &files, entry.id(), |e| e.favourite = true);
+        assert!(
+            restart(&files)
+                .0
+                .load(&files, entry.id())
+                .unwrap()
+                .favourite
+        );
     }
 
     #[test]
@@ -655,6 +892,29 @@ mod tests {
     }
 
     #[test]
+    fn each_creature_fights_once_a_day() {
+        let (mut j, files) = (Journal::new(), Memory::default());
+        for i in 0..3 {
+            scan(&mut j, &files, card(i, 1), 5).unwrap();
+        }
+        assert_eq!(j.open_battles(100), 3);
+        for left in (0..3).rev() {
+            let id = j.sorted(Sort::Daily, "", Some(100))[0];
+            // The day is stored before the battle, which breaks off.
+            change(&mut j, &files, id, |e| assert!(e.use_daily_battle(100)));
+            j = restart(&files).0;
+            assert_eq!(j.open_battles(100), left);
+            change(&mut j, &files, id, |e| assert!(!e.use_daily_battle(100)));
+        }
+        // The next day, and a clock that was turned back.
+        assert_eq!((j.open_battles(101), j.open_battles(99)), (3, 3));
+        change(&mut j, &files, card(1, 1).id(), |e| {
+            assert!(e.use_daily_battle(99));
+            assert!(e.use_daily_battle(100));
+        });
+    }
+
+    #[test]
     fn sorting() {
         let (mut j, files) = (Journal::new(), Memory::default());
         for (i, kind, at) in [(1, 5, 30), (2, 1, 10), (3, 3, 20)] {
@@ -664,8 +924,9 @@ mod tests {
             e.finish_battle(true, 50);
         });
         change(&mut j, &files, card(2, 1).id(), |e| e.favourite = true);
+        change(&mut j, &files, card(3, 3).id(), |e| e.fought = 9);
         let order = |sort| -> Vec<u16> {
-            let ids = j.sorted(sort, "pointer");
+            let ids = j.sorted(sort, "pointer", Some(9));
             ids.iter().map(|id| id.creature).collect()
         };
         let expected = [
@@ -675,9 +936,10 @@ mod tests {
             vec![1, 2, 3],
             vec![2, 3, 1],
             vec![3, 1, 2],
+            vec![2, 1, 3],
         ];
         assert_eq!(Sort::ALL.map(order), expected);
-        assert!(j.sorted(Sort::Name, "pointer 8").is_empty());
+        assert!(j.sorted(Sort::Name, "pointer 8", None).is_empty());
     }
 
     #[test]
@@ -691,7 +953,7 @@ mod tests {
         scan(&mut j, &files, card(9, 1), 0).unwrap();
         let number = |creature| j.head(card(creature, 1).id()).unwrap().number;
         assert_eq!([9, 5, 1].map(number), [1, 3, 4]);
-        let newest = j.sorted(Sort::Newest, "");
+        let newest = j.sorted(Sort::Newest, "", None);
         assert_eq!(newest[0], card(1, 1).id());
     }
 
@@ -710,8 +972,15 @@ mod tests {
         change(&mut j, &files, card(3, 5).id(), |e| e.genuine = Some(true));
         let o = j.overview();
         assert_eq!((o.creatures, o.events, o.signed, o.scans), (4, 2, 1, 5));
+        assert_eq!(o.traded, 0);
         assert_eq!(o.kinds, [1, 0, 0, 0, 2, 0, 0, 1]);
         let found = [o.first, o.latest].map(|h| h.unwrap().id.creature);
         assert_eq!(found, [3, 1]);
+        let mut traded = j.add_traded(&files, copy(50, 1), GIVER, 99).unwrap();
+        (traded.genuine, traded.scans) = (Some(true), 4);
+        j.save(&files, &traded).unwrap();
+        let o = j.overview();
+        assert_eq!((o.creatures, o.traded, o.signed, o.scans), (5, 1, 1, 5));
+        assert_eq!(o.latest.unwrap().id.creature, 1);
     }
 }

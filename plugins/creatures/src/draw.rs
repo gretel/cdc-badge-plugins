@@ -2,12 +2,12 @@
 //! \brief The pages about one creature, drawn as a trading card, and those of a
 //!        find.
 
-use crate::card::Card;
+use crate::card::{BadgeId, Card};
 use crate::icons::{self, SIDE};
 use crate::paint::{
     band, banner, bold, frame, framed, icon, kind_icon, label, meter, picture, seal, small,
-    small_centred, small_right, stage, title, width, Pose, BAND_H, BANNER_H, BOLD_LINE, BOLD_W,
-    CHAR_W, FOOTER_Y, H, LINE, PAD, SCALE_LARGE, SIDE_W, SIDE_X, SPRITE_W, W,
+    small_centred, small_right, stage, title, traded, width, Pose, BAND_H, BANNER_H, BOLD_LINE,
+    BOLD_W, CHAR_W, FOOTER_Y, H, LINE, PAD, SCALE_LARGE, SIDE_W, SIDE_X, SPRITE_W, W,
 };
 use crate::rules::Move;
 use crate::store::Entry;
@@ -84,17 +84,28 @@ pub fn detail(entry: &Entry, found: &str, number: usize) -> Result<()> {
         label(FACTS_X, y, &move_name(card, i))?;
         y += LINE + 4;
     }
-    match entry.genuine {
-        None => {}
-        Some(true) => seal(SEAL_X, PICTURE_Y + 14)?,
-        Some(false) => small_centred(SEAL_X, PICTURE_Y + 18, tr_key("not_signed"))?,
+    match (entry.giver(), entry.genuine) {
+        (Some(giver), _) => {
+            traded(SEAL_X, PICTURE_Y + 14)?;
+            let badge = giver.text().unwrap_or_else(|| tr_key("traded").into());
+            small_centred(SEAL_X, PICTURE_Y + 36, &badge)?;
+        }
+        (_, None) => {}
+        (_, Some(true)) => seal(SEAL_X, PICTURE_Y + 14)?,
+        (_, Some(false)) => small_centred(SEAL_X, PICTURE_Y + 18, tr_key("not_signed"))?,
     }
     rule(y + 1)?;
     y += 6;
-    small(FACTS_X, y, &fill(tr_key("first_scan"), &[("date", found)]))?;
-    let scans = format!("{}", entry.scans);
-    small(FACTS_X, y + LINE, &fill(tr_key("scans"), &[("n", &scans)]))?;
-    if entry.original.as_ref().is_some_and(|o| !o.is_complete()) {
+    let (since, scans) = match entry.giver() {
+        Some(giver) => ("traded_at", given_by(giver)),
+        None => {
+            let scans = format!("{}", entry.scans);
+            ("first_scan", fill(tr_key("scans"), &[("n", &scans)]))
+        }
+    };
+    small(FACTS_X, y, &fill(tr_key(since), &[("date", found)]))?;
+    small(FACTS_X, y + LINE, &scans)?;
+    if entry.original().is_some_and(|o| !o.is_complete()) {
         small_right(FACTS_RIGHT, y + LINE, tr_key("incomplete"))?;
     }
     small(FACTS_X, y + 2 * LINE, &ids(card))?;
@@ -106,11 +117,22 @@ pub fn detail(entry: &Entry, found: &str, number: usize) -> Result<()> {
     canvas::commit(false)
 }
 
-/// Level, stats and battles of a creature.
-pub fn values(entry: &Entry, number: usize) -> Result<()> {
+/// Which badge a traded creature came from.
+pub fn given_by(giver: BadgeId) -> String {
+    match giver.text() {
+        Some(badge) => fill(tr_key("from_badge"), &[("id", &badge)]),
+        None => tr_key("from_unknown").into(),
+    }
+}
+
+/// Level, stats and battles of a creature. `daily` is the key of the words about its
+/// battle today.
+pub fn values(entry: &Entry, number: usize, daily: &str) -> Result<()> {
     let creature = &entry.creature;
     let (card, progress, stats) = (&creature.card, &creature.progress, creature.stats());
     card_page(card, number)?;
+    let below = PICTURE_Y + SPRITE_W + 6;
+    small_centred(PICTURE_X + SPRITE_W / 2 + 2, below, tr_key(daily))?;
     let level = format!("{} {}", tr_key("level"), progress.level());
     level_bar(
         FACTS_X,
@@ -210,6 +232,28 @@ pub fn new_find(card: &Card, number: usize, hidden: bool) -> Result<()> {
         small(SIDE_X, BIG_Y + BOLD_LINE, tr_key("of_collection"))?;
         small(SIDE_X, LAST_Y, &ids(card))?;
     }
+    canvas::commit(false)
+}
+
+/// The real card of a creature that was only traded before.
+pub fn upgraded(card: &Card, number: usize) -> Result<()> {
+    stage(card, Pose::Shining)?;
+    banner(tr_key("upgraded"))?;
+    name_and_kind(card)?;
+    bold(SIDE_X, BIG_Y, &number_text(number))?;
+    small(SIDE_X, BIG_Y + BOLD_LINE, tr_key("was_traded"))?;
+    small(SIDE_X, LAST_Y, &ids(card))?;
+    canvas::commit(false)
+}
+
+/// A copy that just came from another badge.
+pub fn new_copy(card: &Card, number: usize, giver: BadgeId) -> Result<()> {
+    stage(card, Pose::Shining)?;
+    banner(tr_key("new_copy"))?;
+    name_and_kind(card)?;
+    bold(SIDE_X, BIG_Y, &number_text(number))?;
+    small(SIDE_X, BIG_Y + BOLD_LINE, tr_key("of_collection"))?;
+    small(SIDE_X, LAST_Y, &given_by(giver))?;
     canvas::commit(false)
 }
 

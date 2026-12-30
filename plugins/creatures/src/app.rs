@@ -1,21 +1,29 @@
 //! \file
-//! \brief Badge side of the creatures: journal, pages, menus and practice
-//!        battles. Built for the badge only.
+//! \brief Badge side of the creatures: journal, pages, menus and daily battles.
+//!        Built for the badge only.
 
 use crate::arena::{self, Arena, Outcome, Prompt};
-use crate::card::Id;
+use crate::base;
+use crate::cable::Mode;
+use crate::cable_ui::{self, Port};
+use crate::card::{BadgeId, Id};
+use crate::daily::{local_day, Daily, From};
 use crate::draw;
-use crate::duel::{Mode, Step};
+use crate::duel::Step;
 use crate::duel_ui::{self, Link};
 use crate::field::Field;
-use crate::guide::{self, List, Reader};
-use crate::icons;
+use crate::guide::{self, List, Mark, Preview, Row};
+use crate::icons::{self, Icon, SIDE};
 use crate::pack::{Failed, Files, Packs, FILE_MAX};
-use crate::practice::Practice;
-use crate::rules::{practice_xp_gain, Stat};
+use crate::rules::{xp_gain, Creature, Stat};
 use crate::scan::{self, Job};
-use crate::store::{Entry, Error, Head, Journal, Sort};
+use crate::show::{Facts, Show};
+use crate::site::{self, Site};
+use crate::stock::Stock;
+use crate::store::{Entry, Error, Found, Head, Journal, Sort};
+use crate::swap_ui;
 use crate::text::{date_time, literal};
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -32,6 +40,12 @@ pub const TAG: &str = "creatures";
 const TICK_BUDGET_MS: u64 = 60;
 const FILE_LIST_MAX: usize = 4096;
 const NVS_SORT: &str = "sort";
+const NVS_BADGE: &str = "badge_id";
+/// Largest badge id.
+const BADGE_MAX: u32 = 0xFF_FFFF;
+/// Time without a new card after which signatures are checked, which holds up the
+/// reader.
+const CHECK_DELAY_MS: u64 = 4000;
 const TOAST_MS: u16 = 2500;
 
 const ACTION_LIST_ITEM: u32 = 1;
@@ -45,6 +59,7 @@ const ACTION_DELETE: u32 = 8;
 const ACTION_GIVE_UP: u32 = 9;
 const ACTION_MESSAGE: u32 = 10;
 pub const ACTION_WRITE: u32 = 11;
+const ACTION_DAILY: u32 = 12;
 /// The host reads it as "no action".
 const NO_ACTION: u32 = 0;
 
@@ -56,15 +71,25 @@ const ITEM_FIGHT: u32 = 5;
 const ITEM_DELETE: u32 = 6;
 const ITEM_TEAM: u32 = 7;
 const ITEM_TRAIN: u32 = 8;
-const ITEM_PRACTICE: u32 = 9;
+const ITEM_DAILY: u32 = 9;
 const ITEM_BATTLE: u32 = 10;
 const ITEM_TRADE: u32 = 11;
 const ITEM_WRITE: u32 = 12;
 const ITEM_CARD: u32 = 13;
+const ITEM_CABLE_BATTLE: u32 = 14;
+const ITEM_CABLE_TRADE: u32 = 15;
 
-/// Items of the list menu; the smaller ones are indices of `SORT_KEYS`.
+/// Items of the menu of a daily battle.
+const DAILY_FIGHT: u32 = 1;
+const DAILY_WATCH: u32 = 2;
+
+/// Items of the list menu; the smaller ones are indices of `SORT_KEYS`, for the menu
+/// of the sort orders.
 const ITEM_OVERVIEW: u32 = 100;
 const ITEM_SEARCH: u32 = 101;
+const ITEM_NEXT_DAILY: u32 = 102;
+const ITEM_STOCK: u32 = 103;
+const ITEM_SORT: u32 = 104;
 const SORT_KEYS: [&str; Sort::ALL.len()] = [
     "sort_newest",
     "sort_name",
@@ -72,6 +97,7 @@ const SORT_KEYS: [&str; Sort::ALL.len()] = [
     "sort_event",
     "sort_favourites",
     "sort_level",
+    "sort_daily",
 ];
 /// Longest name of a card.
 const SEARCH_MAX: u16 = 24;
@@ -90,9 +116,13 @@ pub enum Screen {
     Picture(Id),
     /// Waits for a tag that gets a copy.
     Write(Id),
-    Practice,
+    /// A copy that just came from another badge.
+    Copy(Id),
+    Daily,
     Offer,
     Duel,
+    Swap,
+    Cable,
 }
 
 impl Screen {
@@ -103,7 +133,8 @@ impl Screen {
             | Self::Detail(id)
             | Self::Values(id)
             | Self::Picture(id)
-            | Self::Write(id) => Some(id),
+            | Self::Write(id)
+            | Self::Copy(id) => Some(id),
             _ => None,
         }
     }
@@ -111,6 +142,8 @@ impl Screen {
 
 pub struct State {
     entered: bool,
+    /// The user was told at the start when the reader is missing.
+    reader_checked: bool,
     /// Packs of the journal that are still to be read, and how many there are.
     unread: Vec<usize>,
     packs: usize,
@@ -133,17 +166,36 @@ pub struct State {
     shown_state: &'static str,
     /// Alternative text of the page for speech output.
     alt: describe::Committed<Option<String>>,
-    practice: Option<Practice>,
-    practice_outcome: Option<Outcome>,
+    /// What the last scan changed.
+    pub found: Found,
+    /// Uptime of the last find and of the last key.
+    pub found_ms: u64,
+    key_ms: u64,
+    /// Uptime until which a message of the plugin may cover the page.
+    toast_ms: u64,
+    /// A signature could not be stored; no more are checked.
+    check_failed: bool,
+    pub badge: BadgeId,
+    daily: Option<Box<Daily>>,
+    /// What the page of a battle tells.
+    pub show: Show,
+    daily_outcome: Option<Outcome>,
+    /// The badge plays the daily battles for both sides.
+    is_watching: bool,
+    /// The creature the menu of the daily battle is about.
+    daily_id: Option<Id>,
+    pub site: Site,
     /// Uptime at which a new find shows more than its shape, 0 when it does.
     pub reveal_ms: u64,
     pub link: Link,
+    pub cable: Port,
 }
 
 impl State {
     const fn new() -> Self {
         Self {
             entered: false,
+            reader_checked: false,
             unread: Vec::new(),
             packs: 0,
             journal: Journal::new(),
@@ -158,10 +210,21 @@ impl State {
             canvas_visible: false,
             shown_state: "",
             alt: describe::Committed::new(),
-            practice: None,
-            practice_outcome: None,
+            found: Found::New,
+            found_ms: 0,
+            key_ms: 0,
+            toast_ms: 0,
+            check_failed: false,
+            badge: BadgeId::UNKNOWN,
+            daily: None,
+            show: Show::new(false),
+            daily_outcome: None,
+            is_watching: false,
+            daily_id: None,
+            site: Site::new(),
             reveal_ms: 0,
             link: Link::new(),
+            cable: Port::new(),
         }
     }
 
@@ -172,12 +235,18 @@ impl State {
     /// Whether cards are read now: on the pages of the journal, while nothing
     /// covers them.
     fn is_scanning(&self) -> bool {
+        let is_visible = self.canvas_visible || time::uptime_ms() < self.toast_ms;
+        // A trade tells the other badge what the journal has.
+        let is_talking = self.link.is_talking() || self.cable.is_open();
         // A tag is not left half written.
         matches!(self.job, Job::Write { .. })
             || self.is_loaded()
-                && self.canvas_visible
-                && !self.link.is_sending()
-                && !matches!(self.screen, Screen::Practice | Screen::Offer | Screen::Duel)
+                && is_visible
+                && !is_talking
+                && !matches!(
+                    self.screen,
+                    Screen::Daily | Screen::Offer | Screen::Duel | Screen::Swap | Screen::Cable
+                )
     }
 
     fn selected(&self) -> Option<Id> {
@@ -192,6 +261,33 @@ impl State {
         self.current.as_ref()
     }
 
+    /// The battle of the page.
+    fn facts(&self) -> Option<Facts<'_>> {
+        match self.screen {
+            Screen::Daily => self.daily.as_ref().map(|daily| daily.facts()),
+            Screen::Duel => self.link.duel().map(|duel| duel.facts()),
+            Screen::Cable => self.cable.facts(),
+            _ => None,
+        }
+    }
+
+    /// Tells the page of a battle what happened. `true` when that is new.
+    fn follow_battle(&mut self, now: u64) -> bool {
+        let was_playing = self.show.is_playing();
+        let mut show = core::mem::replace(&mut self.show, Show::new(false));
+        if let Some(facts) = self.facts() {
+            show.update(&facts, now);
+        }
+        self.show = show;
+        !was_playing && self.show.is_playing()
+    }
+
+    /// The page tells what happened in a battle.
+    fn is_telling(&self) -> bool {
+        matches!(self.screen, Screen::Daily | Screen::Duel | Screen::Cable)
+            && self.show.is_playing()
+    }
+
     /// Selects a creature of the list, if it is there.
     fn select(&mut self, id: Id) {
         if let Some(place) = self.order.iter().position(|o| *o == id) {
@@ -202,7 +298,7 @@ impl State {
     /// Brings the list up to date; the selected creature stays selected.
     pub fn sort_list(&mut self) {
         let selected = self.selected();
-        self.order = self.journal.sorted(self.sort, &self.search);
+        self.order = self.journal.sorted(self.sort, &self.search, today());
         self.cursor = self.cursor.min(self.order.len().saturating_sub(1));
         if let Some(id) = selected {
             self.select(id);
@@ -215,7 +311,13 @@ pub static STATE: PluginCell<State> = PluginCell::new(State::new());
 // --- Helpers ----------------------------------------------------------------
 
 pub fn toast(key: &str, icon: u8) {
+    STATE.borrow_mut().toast_ms = time::uptime_ms() + u64::from(TOAST_MS);
     log::if_err(TAG, ui::push_toast(tr_key(key), icon, TOAST_MS));
+}
+
+/// The local day, `None` while the clock is not set.
+pub fn today() -> Option<u16> {
+    local_day(unix_time(), time::timezone_offset())
 }
 
 /// 0 while the clock is not set.
@@ -243,8 +345,23 @@ pub fn random_bytes() -> Option<[u8; 32]> {
     }
 }
 
-fn random_number() -> u32 {
+pub fn random_number() -> u32 {
     random::u32().unwrap_or_else(|_| time::uptime_ms() as u32)
+}
+
+pub fn random_u64() -> u64 {
+    u64::from(random_number()) << 32 | u64::from(random_number())
+}
+
+/// The id of this badge, made up once and then kept.
+fn badge_id() -> BadgeId {
+    let stored = nvs::get_u32(NVS_BADGE).ok().flatten();
+    let number = stored.filter(|n| (1..=BADGE_MAX).contains(n));
+    BadgeId::from_number(number.unwrap_or_else(|| {
+        let new = 1 + random_number() % BADGE_MAX;
+        log::if_err(TAG, nvs::set_u32(NVS_BADGE, new));
+        new
+    }))
 }
 
 // --- Journal ----------------------------------------------------------------
@@ -282,6 +399,7 @@ fn failed(name: &str, e: cdc_badge_plugin::Error) -> Failed {
 pub fn save_failed(e: Error) {
     let key = match e {
         Error::Full => "journal_full",
+        Error::Known => "r_known",
         Error::Storage => "not_saved",
     };
     toast(key, ui::UI_ICON_ERROR);
@@ -303,9 +421,19 @@ pub fn change<T>(id: Id, f: impl FnOnce(&mut Entry) -> T) -> Option<T> {
     changed.map_err(save_failed).ok()
 }
 
-/// Removes a creature that was deleted or traded away; `false` after a message
-/// when that failed.
-pub fn remove(id: Id) -> bool {
+/// Adds a copy that the badge `giver` gave, with a message when that failed.
+pub fn add_traded(creature: Creature, giver: BadgeId) -> core::result::Result<(), Error> {
+    let traded = {
+        let mut st = STATE.borrow_mut();
+        let traded = st.journal.add_traded(&Flash, creature, giver, unix_time());
+        st.sort_list();
+        traded
+    };
+    traded.map(|_| ()).inspect_err(|e| save_failed(*e))
+}
+
+/// Removes a creature; `false` after a message when that failed.
+fn remove(id: Id) -> bool {
     let removed = {
         let mut st = STATE.borrow_mut();
         let removed = st.journal.remove(&Flash, id);
@@ -317,19 +445,21 @@ pub fn remove(id: Id) -> bool {
 
 /// Books a battle of the own creature `id`.
 pub fn finish_battle(id: Id, won: bool, points: u8) -> Option<Outcome> {
-    change(id, |entry| {
-        let levels = entry.finish_battle(won, points);
-        let progress = &entry.creature.progress;
-        Outcome {
-            won,
-            points,
-            level: progress.level(),
-            xp: progress.xp(),
-            cost: progress.next_level_cost(),
-            level_up: levels > 0,
-            can_train: progress.open_training() > 0,
-        }
-    })
+    change(id, |entry| outcome(entry, won, points))
+}
+
+fn outcome(entry: &mut Entry, won: bool, points: u8) -> Outcome {
+    let levels = entry.finish_battle(won, points);
+    let progress = &entry.creature.progress;
+    Outcome {
+        won,
+        points,
+        level: progress.level(),
+        xp: progress.xp(),
+        cost: progress.next_level_cost(),
+        level_up: levels > 0,
+        can_train: progress.open_training() > 0,
+    }
 }
 
 fn start_loading() {
@@ -338,6 +468,8 @@ fn start_loading() {
     st.unread = Packs::stored(&Flash);
     st.packs = st.unread.len();
     st.sort = *Sort::ALL.get(sort as usize).unwrap_or(&Sort::Newest);
+    st.badge = badge_id();
+    st.site.stock = Stock::open(&Flash);
 }
 
 /// Reads the next pack; `false` when there is none.
@@ -360,17 +492,24 @@ fn load_next() -> bool {
 fn check_signature() {
     let card = {
         let mut st = STATE.borrow_mut();
-        let unchecked = st.journal.heads().iter().find(|h| h.genuine.is_none());
-        let Some(id) = unchecked.map(|h| h.id) else {
+        if st.check_failed {
+            return;
+        }
+        let is_unchecked = |h: &&Head| h.genuine.is_none() && !h.traded;
+        let Some(id) = st.journal.heads().iter().find(is_unchecked).map(|h| h.id) else {
             return;
         };
-        match st.load(id) {
-            Some(entry) => entry.creature.card.clone(),
-            None => return,
+        match st.load(id).map(|entry| entry.creature.card.clone()) {
+            Some(card) => card,
+            None => {
+                st.check_failed = true;
+                return;
+            }
         }
     };
     let (id, genuine) = (card.id(), card.is_genuine());
-    change(id, |entry| entry.genuine = Some(genuine));
+    let stored = change(id, |entry| entry.genuine = Some(genuine));
+    STATE.borrow_mut().check_failed = stored.is_none();
     if STATE.borrow().screen == Screen::Detail(id) {
         redraw();
     }
@@ -389,6 +528,26 @@ fn reader_state(st: &State) -> &'static str {
     }
 }
 
+/// Warns once after the start when the badge finds no reader.
+fn check_reader(now: u64) {
+    let key = {
+        let mut st = STATE.borrow_mut();
+        if core::mem::replace(&mut st.reader_checked, true) {
+            return;
+        }
+        if st.field.reader.is_none() {
+            st.field.find(now);
+        }
+        match st.field.reader {
+            Some(_) => return,
+            None if st.field.held => "port_used",
+            None => "wiring",
+        }
+    };
+    redraw_state();
+    log::if_err(TAG, ui::push_info(tr_meta("name"), tr_key(key)));
+}
+
 /// Shows the list again when the state in its header is out of date.
 fn redraw_state() {
     let changed = {
@@ -403,6 +562,15 @@ fn redraw_state() {
 fn sort_key(sort: Sort) -> &'static str {
     let place = Sort::ALL.iter().position(|s| *s == sort).unwrap_or(0);
     SORT_KEYS[place]
+}
+
+/// What the header of the list says about the reader.
+struct Reader {
+    /// Key of the words.
+    key: &'static str,
+    icon: &'static Icon<SIDE>,
+    /// The words matter more than the sort order.
+    is_urgent: bool,
 }
 
 /// How the header of the list shows a state of the reader.
@@ -437,15 +605,31 @@ fn on_list_key(key: u8) {
 }
 
 fn open_list_menu() -> Result<()> {
-    let (sort, searching) = {
+    let (searching, all, open) = {
         let st = STATE.borrow();
-        (st.sort, !st.search.is_empty())
+        let open = today().map(|today| st.journal.open_battles(today));
+        (!st.search.is_empty(), st.journal.heads().len(), open)
     };
+    let numbers = [open.unwrap_or(0), all].map(|n| format!("{}", n));
+    let [open, all] = &numbers;
+    let daily = fill(tr_key("m_daily_left"), &[("n", open), ("all", all)]);
+    let has_daily = today().is_none() || next_daily(&STATE.borrow()).is_some();
     let search = if searching { "m_show_all" } else { "m_search" };
-    let menu = ui::ContextMenuBuilder::new(tr_meta("name"))
+    let mut menu = ui::ContextMenuBuilder::new(tr_meta("name"))
         .on_select(ACTION_LIST_ITEM)
         .item(tr_key("m_overview"), ITEM_OVERVIEW, ui::UI_ICON_NONE)
-        .item(tr_key(search), ITEM_SEARCH, ui::UI_ICON_NONE);
+        .item(tr_key(search), ITEM_SEARCH, ui::UI_ICON_NONE)
+        .item(tr_key("m_sort"), ITEM_SORT, ui::UI_ICON_NONE);
+    if has_daily {
+        menu = menu.item(&daily, ITEM_NEXT_DAILY, ui::UI_ICON_NONE);
+    }
+    menu.item(tr_key("m_stock"), ITEM_STOCK, ui::UI_ICON_NONE)
+        .push()
+}
+
+fn open_sort_menu() -> Result<()> {
+    let sort = STATE.borrow().sort;
+    let menu = ui::ContextMenuBuilder::new(tr_key("m_sort")).on_select(ACTION_LIST_ITEM);
     SORT_KEYS
         .into_iter()
         .zip(Sort::ALL)
@@ -465,6 +649,12 @@ fn on_list_item(item: u32) -> Result<()> {
     match item {
         ITEM_OVERVIEW => {
             show(Screen::Overview);
+            return Ok(());
+        }
+        ITEM_SORT => return open_sort_menu(),
+        ITEM_NEXT_DAILY => return open_next_daily(),
+        ITEM_STOCK => {
+            site::ask();
             return Ok(());
         }
         ITEM_SEARCH if STATE.borrow().search.is_empty() => {
@@ -514,6 +704,7 @@ pub fn redraw() {
     {
         let mut st = STATE.borrow_mut();
         st.shown_state = reader_state(&st);
+        st.follow_battle(time::uptime_ms());
         let id = match st.screen {
             Screen::List => st.selected(),
             Screen::Offer => duel_ui::picked(&st),
@@ -542,33 +733,97 @@ fn describe_page() {
             words.extend(entry.favourite.then(|| tr_key("favourite").into()));
             describe::words(&words)
         }),
-        Screen::Picture(id) | Screen::Find(id) => st.journal.head(id).map(|h| h.name.clone()),
+        Screen::Picture(id) | Screen::Find(id) | Screen::Copy(id) => {
+            st.journal.head(id).map(|h| h.name.clone())
+        }
         _ => None,
     };
     log::if_err(TAG, st.alt.set_alt(text));
 }
 
+/// Shows the next picture of a battle when it is time.
+fn tick_battle(now: u64) {
+    let changed = {
+        let mut st = STATE.borrow_mut();
+        let is_new = st.follow_battle(now);
+        is_new || st.canvas_visible && st.is_telling() && st.show.tick(now)
+    };
+    if changed {
+        redraw();
+    }
+}
+
+/// `N` ends all that the page of a battle still tells, another key one thing of it.
+fn on_battle_key(key: u8) {
+    {
+        let show = &mut STATE.borrow_mut().show;
+        let now = time::uptime_ms();
+        if key == b'N' {
+            show.skip_all(now);
+        } else {
+            show.skip(now);
+        }
+    }
+    redraw();
+}
+
+fn draw_battle(st: &State) -> Result<()> {
+    let (Some(facts), Some((beat, picture))) = (st.facts(), st.show.now()) else {
+        return Ok(());
+    };
+    let arena = Arena {
+        mine: facts.mine,
+        theirs: facts.theirs,
+        battle: st.show.battle(),
+        side: facts.side,
+        note: "",
+    };
+    arena::scene(&arena, beat, picture)
+}
+
 fn draw_page(st: &State) -> Result<()> {
+    if st.is_telling() {
+        return draw_battle(st);
+    }
     match (st.screen, &st.current) {
         (Screen::List, _) if !st.is_loaded() => {
             guide::title_page(st.packs - st.unread.len(), st.packs)
         }
         (Screen::List, _) => draw_list(st),
-        (Screen::Overview, _) => guide::overview(&st.journal.overview(), found_at),
+        (Screen::Overview, _) => {
+            let badge = st.badge.text().unwrap_or_default();
+            let battles = today().map(|today| st.journal.open_battles(today));
+            guide::overview(&st.journal.overview(), found_at, &badge, battles)
+        }
         (Screen::Detail(id), Some(entry)) => {
             let found = found_at(entry.first_scan);
             let found = found.as_deref().unwrap_or(tr_key("no_date"));
             draw::detail(entry, found, number(st, id))
         }
-        (Screen::Find(_), Some(entry)) if entry.scans > 1 => {
-            let found = found_at(entry.first_scan);
-            let day = found.as_deref().and_then(|at| at.split(' ').next());
-            draw::seen_again(entry, day.unwrap_or(tr_key("no_date")))
-        }
         (Screen::Find(id), Some(entry)) => {
-            draw::new_find(&entry.creature.card, number(st, id), st.reveal_ms > 0)
+            let card = &entry.creature.card;
+            match st.found {
+                Found::New => draw::new_find(card, number(st, id), st.reveal_ms > 0),
+                Found::Upgraded => draw::upgraded(card, number(st, id)),
+                Found::Known => {
+                    let found = found_at(entry.first_scan);
+                    let day = found.as_deref().and_then(|at| at.split(' ').next());
+                    draw::seen_again(entry, day.unwrap_or(tr_key("no_date")))
+                }
+            }
         }
-        (Screen::Values(id), Some(entry)) => draw::values(entry, number(st, id)),
+        (Screen::Copy(id), Some(entry)) => {
+            let giver = entry.giver().unwrap_or(BadgeId::UNKNOWN);
+            draw::new_copy(&entry.creature.card, number(st, id), giver)
+        }
+        (Screen::Values(id), Some(entry)) => {
+            let daily = match today() {
+                None => "daily_no_clock",
+                Some(today) if entry.fought == today => "daily_done",
+                Some(_) => "daily_open",
+            };
+            draw::values(entry, number(st, id), daily)
+        }
         (Screen::Picture(_), Some(entry)) => draw::full(&entry.creature.card),
         (Screen::Write(id), Some(entry)) => {
             let writing = matches!(st.job, Job::Write { .. });
@@ -579,39 +834,44 @@ fn draw_page(st: &State) -> Result<()> {
             | Screen::Detail(_)
             | Screen::Values(_)
             | Screen::Picture(_)
-            | Screen::Write(_),
+            | Screen::Write(_)
+            | Screen::Copy(_),
             None,
         ) => draw::missing(),
-        (Screen::Practice, _) => draw_practice(st),
-        (Screen::Offer, _) => match (duel_ui::chosen(st), duel_ui::offer_prompt(st)) {
+        (Screen::Daily, _) => draw_daily(st),
+        (Screen::Cable, _) => cable_ui::draw(st),
+        (Screen::Swap, _) => match st.link.swap() {
+            Some(swap) => swap_ui::draw(st, swap),
+            None => Ok(()),
+        },
+        (Screen::Offer, _) => match (duel_ui::chosen(st), duel_ui::battle_offer(st)) {
             (Some(mine), Some((theirs, prompt))) => {
                 let arena = Arena {
                     mine,
                     theirs: Some(theirs),
                     battle: None,
                     side: 0,
-                    last: None,
+                    note: "",
                 };
                 arena::arena(&arena, &prompt)
             }
-            _ => Ok(()),
+            _ => match duel_ui::trade_offer(st) {
+                Some(lines) => guide::notes(tr_key("m_trade"), &lines, tr_key("offer_keys")),
+                None => Ok(()),
+            },
         },
-        (Screen::Duel, _) => match &st.link.duel {
+        (Screen::Duel, _) => match st.link.duel() {
             Some(duel) => {
                 if let (Step::Over { won }, Some(outcome)) = (duel.step(), &st.link.outcome) {
-                    let winner = if won {
-                        Some(duel.mine())
-                    } else {
-                        duel.theirs()
-                    };
-                    return arena::outcome(&winner.unwrap_or(duel.mine()).card, outcome);
+                    let winner = duel.theirs().filter(|_| !won).unwrap_or(duel.mine());
+                    return arena::outcome(&winner.card, outcome, tr_key("back_keys"));
                 }
                 let arena = Arena {
                     mine: duel.mine(),
                     theirs: duel.theirs(),
-                    battle: duel.battle(),
+                    battle: st.show.battle(),
                     side: duel.side(),
-                    last: duel.last(),
+                    note: "",
                 };
                 arena::arena(&arena, &duel_ui::prompt(st, duel))
             }
@@ -627,93 +887,126 @@ fn number(st: &State, id: Id) -> usize {
         .map_or(0, |head| usize::from(head.number))
 }
 
+fn row(head: &Head) -> Row<'_> {
+    Row {
+        number: head.number.into(),
+        kind: head.id.kind,
+        name: &head.name,
+        mark: match head.genuine {
+            _ if head.favourite => Mark::Favourite,
+            _ if head.traded => Mark::Traded,
+            Some(false) => Mark::Unsigned,
+            _ => Mark::None,
+        },
+    }
+}
+
 fn draw_list(st: &State) -> Result<()> {
     let all = st.journal.heads().len();
-    let order = st.order.iter();
-    let heads: Vec<&Head> = order.filter_map(|id| st.journal.head(*id)).collect();
+    let heads = st.order.iter().filter_map(|id| st.journal.head(*id));
+    let rows: Vec<Row> = heads.map(row).collect();
     let empty = match st.shown_state {
         _ if all > 0 => "not_found",
         "st_none" => "wiring",
         "st_held" => "port_used",
         _ => "empty",
     };
+    let count = if rows.len() == all {
+        format!("{}", all)
+    } else {
+        format!("{}/{}", rows.len(), all)
+    };
+    let reader = reader(st.shown_state);
+    let words = if reader.is_urgent {
+        reader.key
+    } else {
+        sort_key(st.sort)
+    };
     guide::list(&List {
-        heads: &heads,
-        selected: st.current.as_ref(),
+        title: format!("{} {}", tr_key("journal"), count),
+        words: tr_key(words).into(),
+        icon: Some(reader.icon),
+        rows,
         cursor: st.cursor,
-        all,
-        sort: st.sort,
-        order: sort_key(st.sort),
-        reader: reader(st.shown_state),
-        empty,
+        preview: match &st.current {
+            Some(entry) => Preview::Creature(entry, st.sort),
+            None => Preview::None,
+        },
+        empty: tr_key(empty),
+        footer: tr_key("list_keys"),
     })
 }
 
-fn draw_practice(st: &State) -> Result<()> {
-    let Some(practice) = &st.practice else {
+fn draw_daily(st: &State) -> Result<()> {
+    let Some(daily) = &st.daily else {
         return Ok(());
     };
-    let arena = Arena {
-        mine: &practice.mine,
-        theirs: Some(&practice.theirs),
-        battle: practice.battle.as_ref(),
-        side: 0,
-        last: practice.last,
-    };
-    if let Some(outcome) = &st.practice_outcome {
+    if let Some(outcome) = &st.daily_outcome {
         let winner = if outcome.won {
-            &practice.mine
+            &daily.mine
         } else {
-            &practice.theirs
+            &daily.theirs
         };
-        return arena::outcome(&winner.card, outcome);
+        let keys = if next_daily(st).is_some() {
+            "daily_next_keys"
+        } else {
+            "back_keys"
+        };
+        return arena::outcome(&winner.card, outcome, tr_key(keys));
     }
-    let prompt = match &practice.battle {
+    let arena = Arena {
+        mine: &daily.mine,
+        theirs: Some(&daily.theirs),
+        battle: st.show.battle(),
+        side: 0,
+        note: if daily.from == From::Site {
+            tr_key("s_from")
+        } else {
+            ""
+        },
+    };
+    let prompt = match &daily.battle {
         Some(_) => Prompt::Moves,
         None => Prompt::Hands,
     };
     arena::arena(&arena, &prompt)
 }
 
-/// Goes from the page of a battle or trade to the battle values of the own
-/// creature, or to the one that came for it.
+/// Goes from the page of a battle or trade to the battle values of the own creature,
+/// or to the list.
 pub fn leave_fight() {
     let next = {
         let mut st = STATE.borrow_mut();
-        let mine = match (st.screen, &st.practice, &st.link.duel) {
-            (Screen::Practice, Some(practice), _) => Some(practice.mine.card.id()),
-            (Screen::Duel, _, Some(duel)) => Some(duel.mine().card.id()),
+        let mine = match st.screen {
+            Screen::Daily => st.daily.as_ref().map(|daily| &daily.mine),
+            Screen::Duel => st.link.duel().map(|duel| duel.mine()),
+            Screen::Cable => st.cable.mine(),
             _ => None,
         };
-        let theirs = match (st.screen, &st.link.duel) {
-            (Screen::Duel, Some(duel)) => duel.theirs().map(|c| c.card.id()),
-            _ => None,
-        };
-        st.practice = None;
-        st.practice_outcome = None;
-        [mine.map(Screen::Values), theirs.map(Screen::Detail)]
-            .into_iter()
-            .flatten()
-            .find(|page| {
-                page.creature()
-                    .is_some_and(|id| st.journal.head(id).is_some())
-            })
+        let id = mine.map(|creature| creature.card.id());
+        (st.daily, st.daily_outcome) = (None, None);
+        id.filter(|id| st.journal.head(*id).is_some())
     };
-    match next {
-        Some(page) => show(page),
-        None => show(Screen::List),
-    }
+    show(next.map_or(Screen::List, Screen::Values));
 }
 
 fn on_key(key: u8) {
-    let screen = STATE.borrow().screen;
+    let (screen, is_telling) = {
+        let mut st = STATE.borrow_mut();
+        (st.key_ms, st.toast_ms) = (time::uptime_ms(), 0);
+        (st.screen, st.is_telling())
+    };
+    if is_telling {
+        return on_battle_key(key);
+    }
     match (screen, key) {
         (Screen::List, _) => on_list_key(key),
         (Screen::Overview, b'Y' | b'N') => show(Screen::List),
         (Screen::Overview, _) => {}
         (Screen::Find(id), _) => show(Screen::Detail(id)),
         (Screen::Detail(_), b'N') => show(Screen::List),
-        (Screen::Detail(id), b'Y' | b'3') => log::if_err(TAG, open_menu(id)),
+        (Screen::Detail(id), b'Y') => log::if_err(TAG, open_menu(id)),
+        (Screen::Detail(id), b'3') => log::if_err(TAG, open_fight_menu(id)),
         (Screen::Detail(id), b'5') => show(Screen::Values(id)),
         (Screen::Detail(id), b'4' | b'6') => browse(Screen::Detail, id, key == b'6'),
         (Screen::Values(id), b'4' | b'6') => browse(Screen::Values, id, key == b'6'),
@@ -727,26 +1020,19 @@ fn on_key(key: u8) {
             }
         }
         (Screen::Detail(_) | Screen::Values(_) | Screen::Picture(_) | Screen::Write(_), _) => {}
-        (Screen::Practice, _) => on_practice_key(key),
-        (Screen::Offer, b'4') => duel_ui::change_pick(false),
-        (Screen::Offer, b'6') => duel_ui::change_pick(true),
-        (Screen::Offer, b'Y') => duel_ui::accept_offer(),
-        (Screen::Offer, b'N') => {
-            duel_ui::decline_offer();
-            show(Screen::List);
+        (Screen::Copy(id), _) => {
+            let is_trading = STATE.borrow().link.swap().is_some();
+            show(if is_trading {
+                Screen::Swap
+            } else {
+                Screen::Detail(id)
+            });
         }
-        (Screen::Offer, _) => {}
-        (Screen::Duel, _) => {
-            let finished = match &STATE.borrow().link.duel {
-                Some(duel) => duel.is_finished(),
-                None => true,
-            };
-            match (key, finished) {
-                (b'Y' | b'N', true) => leave_fight(),
-                (b'N', false) => ask_give_up(),
-                _ => duel_ui::on_key(key),
-            }
-        }
+        (Screen::Daily, _) => on_daily_key(key),
+        (Screen::Offer, _) => duel_ui::on_offer_key(key),
+        (Screen::Duel, _) => duel_ui::on_key(key),
+        (Screen::Swap, _) => swap_ui::on_key(key),
+        (Screen::Cable, _) => cable_ui::on_key(key),
     }
 }
 
@@ -766,16 +1052,18 @@ fn browse(page: fn(Id) -> Screen, id: Id, forward: bool) {
     }
 }
 
-fn ask_give_up() {
-    let asked = ui::push_confirm(tr_key("ask_give_up"), ui::UI_ICON_ALERT, ACTION_GIVE_UP);
+/// Asks before a battle or trade is left; `key` is that of the question.
+pub fn ask_give_up(key: &str) {
+    let asked = ui::push_confirm(tr_key(key), ui::UI_ICON_ALERT, ACTION_GIVE_UP);
     log::if_err(TAG, asked);
 }
 
 fn on_give_up() {
     let screen = STATE.borrow().screen;
     match screen {
-        Screen::Practice => {}
-        Screen::Duel => duel_ui::give_up(),
+        Screen::Daily => {}
+        Screen::Duel | Screen::Swap => duel_ui::give_up(),
+        Screen::Cable => cable_ui::give_up(),
         _ => return,
     }
     leave_fight();
@@ -802,16 +1090,20 @@ fn open_menu(id: Id) -> Result<()> {
     } else {
         "m_favourite_on"
     };
-    let items = [
+    let mut items = Vec::from([
         ("m_picture", ITEM_PICTURE),
         (favourite, ITEM_FAVOURITE),
         ("m_secret", ITEM_SECRET),
-        ("m_write", ITEM_WRITE),
+    ]);
+    if entry.original().is_some() {
+        items.push(("m_write", ITEM_WRITE));
+    }
+    items.extend([
         ("m_card", ITEM_CARD),
         ("m_values", ITEM_VALUES),
         ("m_fight", ITEM_FIGHT),
         ("m_delete", ITEM_DELETE),
-    ];
+    ]);
     push_menu(&entry.creature.card.name(), &items)
 }
 
@@ -829,10 +1121,15 @@ fn open_fight_menu(id: Id) -> Result<()> {
     if entry.creature.progress.open_training() > 0 {
         items.push(("m_train", ITEM_TRAIN));
     }
+    // Without a clock the entry stays and tells what is missing.
+    if today() != Some(entry.fought) {
+        items.push(("m_daily", ITEM_DAILY));
+    }
     items.extend([
-        ("m_practice", ITEM_PRACTICE),
         ("m_battle", ITEM_BATTLE),
         ("m_trade", ITEM_TRADE),
+        ("m_cable_battle", ITEM_CABLE_BATTLE),
+        ("m_cable_trade", ITEM_CABLE_TRADE),
     ]);
     push_menu(tr_key("m_fight"), &items)
 }
@@ -867,9 +1164,11 @@ fn on_menu(item: u32) -> Result<()> {
             }
         }
         ITEM_TRAIN => return open_training_menu(&entry),
-        ITEM_PRACTICE => start_practice(entry),
-        ITEM_BATTLE => duel_ui::start(Mode::Battle, entry.creature),
-        ITEM_TRADE => duel_ui::start(Mode::Trade, entry.creature),
+        ITEM_DAILY => return open_daily(id),
+        ITEM_BATTLE => duel_ui::start_battle(entry.creature),
+        ITEM_TRADE => swap_ui::start(),
+        ITEM_CABLE_BATTLE => cable_ui::start(Mode::Battle, entry.creature),
+        ITEM_CABLE_TRADE => cable_ui::start(Mode::Trade, entry.creature),
         ITEM_SECRET => {
             let card = &entry.creature.card;
             let secret = card.secret();
@@ -893,8 +1192,13 @@ fn on_menu(item: u32) -> Result<()> {
 /// Everything known about the original tag.
 fn show_card(entry: &Entry) -> Result<()> {
     let name = entry.creature.card.name();
-    let Some(original) = &entry.original else {
-        return ui::push_info(name, tr_key("no_original"));
+    let Some(original) = entry.original() else {
+        let giver = entry.giver().and_then(BadgeId::text);
+        let text = match giver {
+            Some(badge) => fill(tr_key("traded_by"), &[("id", &badge)]),
+            None => tr_key("traded_by_unknown").into(),
+        };
+        return ui::push_info(name, text);
     };
     let rows = original.rows();
     let list = ui::ListBuilder::new(format!("{}: {}", name, tr_key("m_card")));
@@ -942,47 +1246,136 @@ fn on_train(index: u32) {
     }
 }
 
-// --- Practice ---------------------------------------------------------------
+// --- Daily battle -----------------------------------------------------------
 
-/// Starts a battle against another creature of the journal, or against the
-/// same one when there is no other.
-fn start_practice(entry: Entry) {
-    {
-        let mut st = STATE.borrow_mut();
-        let heads = st.journal.heads().iter().map(|h| h.id);
-        let others: Vec<Id> = heads.filter(|id| *id != entry.id()).collect();
-        let opponent = match others.len() {
-            0 => None,
-            n => st.load(others[random_number() as usize % n]),
-        };
-        let opponent = opponent.unwrap_or(&entry).creature.card.clone();
-        let practice = Practice::new(entry.creature, opponent, random_number());
-        st.practice = Some(practice);
-        st.practice_outcome = None;
-    }
-    show(Screen::Practice);
+/// The first creature in the order of the list that may still fight today.
+fn next_daily(st: &State) -> Option<Id> {
+    let today = today()?;
+    let is_open = |id: &&Id| st.journal.head(**id).is_some_and(|h| h.fought != today);
+    st.order.iter().find(is_open).copied()
 }
 
-fn on_practice_key(key: u8) {
-    let ended = STATE.borrow().practice_outcome.is_some();
-    match key {
-        b'Y' | b'N' if ended => leave_fight(),
-        b'N' => ask_give_up(),
-        b'1'..=b'3' if !ended => {
-            let (result, id, level) = {
+fn open_next_daily() -> Result<()> {
+    let next = next_daily(&STATE.borrow());
+    match next {
+        Some(id) => return open_daily(id),
+        None => toast("clock_unset", ui::UI_ICON_ERROR),
+    }
+    Ok(())
+}
+
+/// Asks who plays for the creature `id`.
+fn open_daily(id: Id) -> Result<()> {
+    let name = {
+        let mut st = STATE.borrow_mut();
+        st.daily_id = Some(id);
+        match st.journal.head(id) {
+            Some(head) => head.name.clone(),
+            None => return Ok(()),
+        }
+    };
+    match today() {
+        None => toast("clock_unset", ui::UI_ICON_ERROR),
+        Some(_) => {
+            return ui::ContextMenuBuilder::new(&name)
+                .on_select(ACTION_DAILY)
+                .item(tr_key("daily_fight"), DAILY_FIGHT, ui::UI_ICON_NONE)
+                .item(tr_key("daily_watch"), DAILY_WATCH, ui::UI_ICON_NONE)
+                .push()
+        }
+    }
+    Ok(())
+}
+
+/// An opponent: another creature of the journal, one of the site or one the plugin
+/// brings along, each source that has some as often as the others.
+fn opponent(st: &State, mine: &Entry) -> Option<(crate::card::Card, From)> {
+    let heads = st.journal.heads().iter().map(|h| h.id);
+    let others: Vec<Id> = heads.filter(|id| *id != mine.id()).collect();
+    let mut sources = Vec::from([From::Base]);
+    sources.extend((!others.is_empty()).then_some(From::Journal));
+    sources.extend((!st.site.stock.is_empty()).then_some(From::Site));
+    let card = |from| match from {
+        From::Base => None,
+        From::Site => st.site.random_card(),
+        From::Journal => {
+            let id = others[random_number() as usize % others.len()];
+            Some(st.journal.load(&Flash, id)?.creature.card)
+        }
+    };
+    let from = sources[random_number() as usize % sources.len()];
+    // One that cannot be read is replaced.
+    card(from)
+        .map(|card| (card, from))
+        .or_else(|| Some((base::card(random_number())?, From::Base)))
+}
+
+/// Uses the daily battle of a creature and starts it. When the badge plays, the
+/// whole battle is over in this call.
+fn start_daily(id: Id, is_watching: bool) {
+    let Some(today) = today() else {
+        return toast("clock_unset", ui::UI_ICON_ERROR);
+    };
+    let started = {
+        let mut st = STATE.borrow_mut();
+        st.is_watching = is_watching;
+        let Some(mine) = st.load(id).cloned() else {
+            return;
+        };
+        let Some((card, from)) = opponent(&st, &mine) else {
+            return;
+        };
+        Daily::new(mine.creature, card, from, random_number())
+    };
+    let mut daily = Box::new(started);
+    if is_watching {
+        daily.finish();
+    }
+    // One write uses the battle, before it begins or together with its result.
+    let result = daily.won().map(|won| {
+        let level = daily.theirs.progress.level();
+        (won, xp_gain(level, won))
+    });
+    let outcome = change(id, |entry| {
+        let is_open = entry.use_daily_battle(today);
+        is_open.then(|| result.map(|(won, points)| outcome(entry, won, points)))
+    });
+    let Some(Some(outcome)) = outcome else {
+        return;
+    };
+    {
+        let mut st = STATE.borrow_mut();
+        st.daily = Some(daily);
+        st.show = Show::new(is_watching);
+        st.daily_outcome = outcome;
+    }
+    show(Screen::Daily);
+}
+
+fn on_daily_key(key: u8) {
+    let (ended, next, is_watching) = {
+        let st = STATE.borrow();
+        (st.daily_outcome.is_some(), next_daily(&st), st.is_watching)
+    };
+    match (key, next) {
+        (b'Y', Some(next)) if ended => start_daily(next, is_watching),
+        (b'Y' | b'N', _) if ended => leave_fight(),
+        (b'N', _) => ask_give_up("ask_give_up"),
+        (b'1'..=b'3', _) if !ended => {
+            let result = {
                 let mut st = STATE.borrow_mut();
-                let Some(practice) = &mut st.practice else {
+                let Some(daily) = &mut st.daily else {
                     return;
                 };
-                if !practice.choose(key - b'1', random_number()) {
+                if !daily.choose(key - b'1') {
                     return;
                 }
-                let level = practice.theirs.progress.level();
-                (practice.won(), practice.mine.card.id(), level)
+                let level = daily.theirs.progress.level();
+                daily.won().map(|won| (daily.mine.card.id(), won, level))
             };
-            if let Some(won) = result {
-                let outcome = finish_battle(id, won, practice_xp_gain(level, won));
-                STATE.borrow_mut().practice_outcome = outcome;
+            if let Some((id, won, level)) = result {
+                let outcome = finish_battle(id, won, xp_gain(level, won));
+                STATE.borrow_mut().daily_outcome = outcome;
             }
             redraw();
         }
@@ -994,6 +1387,7 @@ fn on_practice_key(key: u8) {
 
 fn close() {
     duel_ui::close();
+    cable_ui::close();
     let mut st = STATE.borrow_mut();
     if let Some(reader) = st.field.reader.take() {
         let _ = reader.field(false);
@@ -1057,7 +1451,10 @@ pub extern "C" fn plugin_on_tick(uptime_ms: u64) -> i32 {
         }
         return 0;
     }
+    check_reader(uptime_ms);
     duel_ui::tick(uptime_ms);
+    cable_ui::tick();
+    tick_battle(uptime_ms);
     if !STATE.borrow().is_scanning() {
         scan::cancel_read();
     }
@@ -1076,7 +1473,14 @@ pub extern "C" fn plugin_on_tick(uptime_ms: u64) -> i32 {
             redraw();
         }
     } else if !busy && STATE.borrow().is_scanning() {
-        check_signature();
+        let (key_ms, found_ms) = {
+            let st = STATE.borrow();
+            (st.key_ms, st.found_ms)
+        };
+        if uptime_ms >= found_ms + CHECK_DELAY_MS {
+            check_signature();
+        }
+        site::tick(uptime_ms, key_ms.max(found_ms));
     }
     0
 }
@@ -1094,6 +1498,12 @@ pub extern "C" fn plugin_on_action(action_id: u32, _idx: u32, user_data: u32) ->
         ACTION_KEY => on_key(user_data as u8),
         ACTION_MENU => log::if_err(TAG, on_menu(user_data)),
         ACTION_TRAIN => on_train(user_data),
+        ACTION_DAILY => {
+            let id = STATE.borrow().daily_id;
+            if let Some(id) = id {
+                start_daily(id, user_data == DAILY_WATCH);
+            }
+        }
         ACTION_SEARCH if confirmed => log::if_err(TAG, on_search()),
         ACTION_DELETE if confirmed => delete(),
         ACTION_GIVE_UP if confirmed => on_give_up(),
